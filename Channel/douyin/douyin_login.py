@@ -22,34 +22,19 @@ from utils.path_utils import get_app_dir
 from utils.runtime_path import get_data_path
 from utils.logger_loguru import get_logger
 from Channel.douyin.session_paths import pigeon_session_path
+from utils.platform_runtime import (
+    configure_frozen_playwright_driver,
+    configure_playwright_browsers_path,
+    find_local_browser,
+    kill_process_tree,
+    new_session_kwargs,
+)
 
-# 设置 Playwright 浏览器路径
+# 设置 Playwright 浏览器路径（项目内 .browsers 优先，否则用平台缓存目录）
 app_dir = get_app_dir()
 data_dir = get_data_path()
-browsers_path = app_dir / ".browsers"
-if browsers_path.exists():
-    os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(browsers_path)
-    logger_temp = get_logger("Douyin_login_init")
-    logger_temp.info(f"设置 Playwright 浏览器路径: {browsers_path}")
-else:
-    os.environ["PLAYWRIGHT_BROWSERS_PATH"] = os.path.join(os.getenv("LOCALAPPDATA", ""), "ms-playwright")
-
-# PyInstaller 打包（frozen）时，Playwright 默认用 inspect.getfile 定位驱动，
-# 会指向构建机路径而失效。这里显式接管：node.exe 走环境变量，cli.js 走 monkeypatch。
-import sys as _sys
-if getattr(_sys, "frozen", False):
-    _driver_dir = Path(_sys._MEIPASS) / "playwright" / "driver"
-    _node = _driver_dir / "node.exe"
-    _cli = _driver_dir / "package" / "cli.js"
-    if _node.exists():
-        os.environ["PLAYWRIGHT_NODEJS_PATH"] = str(_node)
-    if _cli.exists():
-        from playwright._impl import _driver as _pw_driver
-        _pw_driver.compute_driver_executable = lambda: (
-            os.environ.get("PLAYWRIGHT_NODEJS_PATH", str(_node)),
-            str(_cli),
-        )
-del _sys
+configure_playwright_browsers_path(app_dir)
+configure_frozen_playwright_driver()
 
 import json
 import hashlib
@@ -128,16 +113,7 @@ class _CdpContextHandle:
         except Exception:
             pass
         if self._proc and self._proc.poll() is None:
-            try:
-                subprocess.run(
-                    ["taskkill", "/T", "/F", "/PID", str(self._proc.pid)],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                )
-            except Exception:
-                try:
-                    self._proc.kill()
-                except Exception:
-                    pass
+            kill_process_tree(self._proc)
 
 
 class DouyinLogin():
@@ -187,24 +163,10 @@ class DouyinLogin():
         '--disable-dev-shm-usage',
     ]
 
-    _BROWSER_PATHS = [
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-        r"{localappdata}\Google\Chrome\Application\chrome.exe",
-    ]
-
     @staticmethod
     def _resolve_browser_path():
-        """探测本地浏览器 exe 路径。返回 (path, channel_name) 或 (None, None)。"""
-        localappdata = os.getenv("LOCALAPPDATA", "")
-        for raw in DouyinLogin._BROWSER_PATHS:
-            p = raw.replace("{localappdata}", localappdata)
-            if os.path.isfile(p):
-                channel = "msedge" if "Edge" in p else "chrome"
-                return p, channel
-        return None, None
+        """探测本地浏览器路径。Windows 优先 Edge，其他平台回退 Chrome。"""
+        return find_local_browser(("msedge", "chrome"))
 
     def _clean_profile_locks(self, user_data_dir: str) -> None:
         """启动前清理 user_data_dir 中 Chromium 的单例锁文件。"""
@@ -320,6 +282,7 @@ class DouyinLogin():
         try:
             proc = subprocess.Popen(
                 args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                **new_session_kwargs(),
             )
         except Exception as e:
             self.logger.warning(f"手动启动浏览器失败: {type(e).__name__}")
@@ -350,7 +313,7 @@ class DouyinLogin():
 
         if not ready:
             if proc.poll() is None:
-                proc.terminate()
+                kill_process_tree(proc)
             self._log_proc_stderr(
                 stderr_chunks, drain_thread,
                 f"CDP 回退：等待 CDP 端点超时 port={port}",
@@ -366,7 +329,7 @@ class DouyinLogin():
             return _CdpContextHandle(context, proc)
         except Exception as e:
             if proc.poll() is None:
-                proc.terminate()
+                kill_process_tree(proc)
             self._log_proc_stderr(
                 stderr_chunks, drain_thread,
                 f"CDP 回退连接失败: {type(e).__name__}",

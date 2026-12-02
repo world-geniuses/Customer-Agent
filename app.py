@@ -18,8 +18,6 @@
 - PDDChannel 每个 AutoReplyThread 独立实例，共享 ConnectionStatusManager
 """
 import sys
-import ctypes
-import os
 from pathlib import Path
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import QApplication
@@ -54,11 +52,11 @@ def get_project_root():
     return Path(__file__).resolve().parent
 
 def setup_playwright_browsers_path():
-    """设置 Playwright 浏览器安装路径"""
+    """设置 Playwright 浏览器安装路径（跨平台）"""
+    from utils.platform_runtime import configure_playwright_browsers_path
+
     project_root = get_project_root()
-    browsers_path = project_root / ".browsers"
-    os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(browsers_path)
-    return browsers_path
+    return configure_playwright_browsers_path(project_root)
 
 def main():
     """应用程序主函数"""

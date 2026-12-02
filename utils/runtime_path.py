@@ -37,13 +37,24 @@ def get_base_path() -> Path:
 
 
 def get_data_path() -> Path:
-    """Return the writable per-user data directory."""
+    """Return the writable per-user data directory.
+
+    A frozen Windows build keeps data under %LOCALAPPDATA%, macOS uses the
+    standard Application Support directory, and other POSIX systems follow
+    the XDG data convention. Development runs keep using the repository root.
+    """
     if not is_frozen():
         return get_base_path()
-    local_app_data = os.environ.get("LOCALAPPDATA")
-    if local_app_data:
-        return Path(local_app_data) / "Agent-Customer"
-    return get_base_path()
+    if os.name == "nt":
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            return Path(local_app_data) / "Agent-Customer"
+        return get_base_path()
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "Agent-Customer"
+    xdg_data_home = os.environ.get("XDG_DATA_HOME")
+    base = Path(xdg_data_home) if xdg_data_home else Path.home() / ".local" / "share"
+    return base / "Agent-Customer"
 
 
 def resolve_data_path(path: Union[str, Path]) -> Path:
@@ -153,7 +164,7 @@ def get_config_path(config_name: str = "config.json") -> Path:
     Returns:
         Path: 配置文件的绝对路径
     """
-    # 配置属于用户数据，打包后放到 LOCALAPPDATA，避免安装目录不可写。
+    # 配置属于用户数据，打包后放到平台用户数据目录，避免安装目录不可写。
     target = get_data_path() / config_name
     if is_frozen() and not target.exists():
         legacy = get_base_path() / config_name

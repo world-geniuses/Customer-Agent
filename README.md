@@ -59,7 +59,8 @@
 ## 环境要求
 
 - Python >= 3.11
-- Windows 操作系统（打包为 exe 后可在 Windows 上独立运行）
+- Windows：可构建并分发 exe 安装包
+- macOS 11+（Apple Silicon）：可源码运行，或构建未签名、未公证的本地 `.app`；需要本机安装 Chrome（登录和商品抓取使用系统浏览器）
 
 ## 安装
 
@@ -126,7 +127,28 @@ python scripts/build_win_exe.py --clean
 
 > 若仅需 PyInstaller 的 onedir 目录、不生成安装程序，加 `--skip-installer`。
 
-### CI 自动构建
+## 构建 macOS 应用（开发/自用）
+
+在 macOS 上运行：
+
+```bash
+python scripts/build_mac_app.py --clean
+```
+
+产物：
+
+- `dist/Agent-Customer.app`：可双击运行的应用包（arm64）
+- `dist/Agent-Customer-macOS-<版本号>.zip`：方便拷贝的压缩包
+
+说明：
+
+- 构建脚本会生成 `.icns`、调用 PyInstaller 的 `BUNDLE`，并做 ad-hoc 签名；**不包含 Developer ID 签名和 Apple 公证**。
+- 首次打开若被 Gatekeeper 拦截，请右键 → 打开，或执行 `xattr -dr com.apple.quarantine dist/Agent-Customer.app`。
+- macOS 版会使用本机已安装的 Chrome/Edge 完成登录和商品抓取，不内置 Chromium。
+- 用户数据写入 `~/Library/Application Support/Agent-Customer/`。
+- 当前 macOS 上 API Key、账号 Cookie 和密码仍按非 Windows 回退策略以明文写入配置/数据库；正式分发前应接入 Keychain。
+
+## CI 自动构建（Windows）
 
 推送 `v*` 格式的 tag 会触发 GitHub Actions 自动构建并发布 Release：
 

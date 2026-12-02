@@ -43,17 +43,12 @@ FEIGE_PROFILE = os.path.join(
 )
 WORKSPACE_URL = "https://im.jinritemai.com/pc_seller_v2/main/workspace"
 
-_EDGE_CANDIDATES = [
-    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-]
-
-
 def _find_edge():
-    for c in _EDGE_CANDIDATES:
-        if os.path.exists(c):
-            return c
-    return None
+    """Return a local Edge/Chrome executable for the browser bridge."""
+    from utils.platform_runtime import find_local_browser
+
+    browser_path, _ = find_local_browser(("msedge", "chrome"))
+    return browser_path
 
 
 def _logger():

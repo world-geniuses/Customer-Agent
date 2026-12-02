@@ -28,6 +28,13 @@ try:
 except (OSError, KeyError, TypeError):
     PROJECT_VERSION = "0.0.0-dev"
 
+# 安装包/应用版本优先取构建脚本传入的 APP_VERSION（来自 git tag）；否则用
+# pyproject 的版本。macOS 的 Info.plist 需要这个值。
+APP_VERSION = os.environ.get("APP_VERSION", "").strip().lstrip("v") or PROJECT_VERSION
+IS_MAC = sys.platform == "darwin"
+APP_NAME = "Agent-Customer"
+APP_ICON = PROJECT_ROOT / "icon" / ("icon.icns" if IS_MAC else "icon.ico")
+
 # ================================
 # Playwright 驱动打包
 # ================================
@@ -271,12 +278,12 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=str(PROJECT_ROOT / "icon" / "icon.ico"),
+    icon=str(APP_ICON),
     # Windows 特定
     version="",
     description="电商AI客服助手",
-    product_name="Agent-Customer",
-    product_version=PROJECT_VERSION,
+    product_name=APP_NAME,
+    product_version=APP_VERSION,
     company_name="",
     legal_copyright="",
     # 权限
@@ -296,3 +303,25 @@ coll = COLLECT(
     upx_exclude=[],
     name="AgentCustomer",
 )
+
+# ================================
+# macOS .app（未签名，自用）
+# ================================
+# PyInstaller 的 COLLECT 只产出 onedir 目录；macOS 需要 BUNDLE 才能生成可双击的
+# .app。签名/公证留给发布流程，本地构建脚本会额外做 ad-hoc 签名。
+if IS_MAC:
+    app = BUNDLE(
+        coll,
+        name=f"{APP_NAME}.app",
+        icon=str(APP_ICON),
+        bundle_identifier="com.agentcustomer.desktop",
+        info_plist={
+            "CFBundleDisplayName": APP_NAME,
+            "CFBundleName": APP_NAME,
+            "CFBundleShortVersionString": APP_VERSION,
+            "CFBundleVersion": APP_VERSION,
+            "LSMinimumSystemVersion": "11.0",
+            "NSHighResolutionCapable": True,
+            "LSApplicationCategoryType": "public.app-category.business",
+        },
+    )

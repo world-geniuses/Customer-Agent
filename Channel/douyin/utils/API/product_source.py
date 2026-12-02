@@ -21,6 +21,11 @@ from urllib.parse import urlsplit
 from websockets.sync.client import connect
 
 from utils.logger_loguru import get_logger
+from utils.platform_runtime import (
+    find_local_browser,
+    kill_process_tree,
+    new_session_kwargs,
+)
 from utils.runtime_path import get_data_path
 
 logger = get_logger("DouyinProductSource")
@@ -69,10 +74,6 @@ class DouyinProductSource:
 
     PRODUCT_PAGE_URL = "https://fxg.jinritemai.com/ffa/g/list"
     PRODUCT_LIST_PATH = "/product/tproduct/list"
-    EDGE_CANDIDATES = (
-        Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
-        Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
-    )
 
     def __init__(self, shop_id: str, user_id: str, timeout: float = 45,
                  profile_dir: Optional[Path] = None, browser_path: Optional[Path] = None):
@@ -164,6 +165,7 @@ class DouyinProductSource:
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            **new_session_kwargs(),
         )
         client = None
         try:
@@ -189,11 +191,7 @@ class DouyinProductSource:
             if client is not None:
                 client.close()
             if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
+                kill_process_tree(process)
 
     @classmethod
     def normalize_product(cls, item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -253,10 +251,11 @@ class DouyinProductSource:
 
     @classmethod
     def _find_edge(cls) -> Path:
-        for candidate in cls.EDGE_CANDIDATES:
-            if candidate.exists():
-                return candidate
-        raise FileNotFoundError("Microsoft Edge was not found")
+        """Return a local Chromium browser (Edge preferred, then Chrome)."""
+        browser_path, _ = find_local_browser(("msedge", "chrome"))
+        if browser_path:
+            return Path(browser_path)
+        raise FileNotFoundError("Microsoft Edge or Google Chrome was not found")
 
     @staticmethod
     def _wait_for_target(port: int) -> Dict[str, Any]:
