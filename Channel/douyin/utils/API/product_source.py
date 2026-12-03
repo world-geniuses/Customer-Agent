@@ -75,7 +75,7 @@ class DouyinProductSource:
     PRODUCT_PAGE_URL = "https://fxg.jinritemai.com/ffa/g/list"
     PRODUCT_LIST_PATH = "/product/tproduct/list"
 
-    def __init__(self, shop_id: str, user_id: str, timeout: float = 45,
+    def __init__(self, shop_id: str, user_id: str, timeout: float = 90,
                  profile_dir: Optional[Path] = None, browser_path: Optional[Path] = None):
         self.shop_id = str(shop_id)
         self.user_id = str(user_id)
