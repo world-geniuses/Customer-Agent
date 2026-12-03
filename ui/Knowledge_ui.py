@@ -2,10 +2,11 @@
 知识库管理UI模块
 ==============
 
-提供产品知识和客服知识管理界面，包含：
+提供商品链接知识、产品知识和客服知识管理界面，包含：
 - 顶部店铺选择器
-- 两个标签页：产品知识 / 客服知识
-- 自动同步产品知识（拼多多API + LLM提取）
+- 三个标签页：商品链接知识 / 产品知识 / 客服知识
+- 自动同步商品链接知识（拼多多API + LLM提取）
+- 产品知识全局维护，可绑定到多个商品链接
 - 客服知识人工添加/编辑/删除
 """
 from __future__ import annotations
@@ -18,7 +19,7 @@ from PyQt6.QtWidgets import (
     QStackedWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
     QPushButton, QMessageBox, QDialog, QDialogButtonBox, QInputDialog,
     QLineEdit, QTextEdit, QCheckBox, QProgressBar, QFrame, QFileDialog,
-    QSpinBox
+    QSpinBox, QListWidget, QListWidgetItem
 )
 from PyQt6.QtCore import Qt, pyqtSignal, QThread
 from qfluentwidgets import (
@@ -33,6 +34,7 @@ from database.knowledge_service import KnowledgeService
 from database.product_sync import ProductSyncService, SyncProgress
 from database.models import ProductKnowledge, CustomerServiceKnowledge, Shop
 from service import knowledge_io
+from service import product_io
 from utils.logger_loguru import get_logger
 
 if TYPE_CHECKING:
@@ -121,12 +123,12 @@ class IndexRebuildWorker(QThread):
 
 
 class ProductDetailDialog(QDialog):
-    """产品知识详情对话框，支持编辑"""
+    """商品链接知识详情对话框，支持编辑"""
 
     def __init__(self, product: ProductKnowledge, parent=None):
         super().__init__(parent)
         self.product = product
-        self.setWindowTitle("产品知识详情")
+        self.setWindowTitle("商品链接知识详情")
         self.resize(700, 500)
         self._init_ui()
 
@@ -143,7 +145,7 @@ class ProductDetailDialog(QDialog):
         self.content_label = QLabel("提取知识:")
         self.content_edit = QTextEdit()
         self.content_edit.setPlainText(self.product.extracted_content or "")
-        self.content_edit.setPlaceholderText("LLM提取的产品知识会显示在这里，你可以手动编辑")
+        self.content_edit.setPlaceholderText("LLM从该商品链接提取的知识会显示在这里，你可以手动编辑")
         layout.addWidget(self.content_label)
         layout.addWidget(self.content_edit)
 
@@ -301,6 +303,282 @@ class CsAddEditDialog(QDialog):
         }
 
 
+class ProductInfoDialog(QDialog):
+    """产品知识（全局）新增/编辑对话框。"""
+
+    def __init__(
+        self,
+        service: KnowledgeService,
+        existing=None,
+        prefill_name: str = "",
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.service = service
+        self.existing = existing
+        self.setWindowTitle("编辑产品" if existing else "新增产品")
+        self.resize(640, 560)
+        self._init_ui(prefill_name)
+
+    def _init_ui(self, prefill_name: str) -> None:
+        layout = QVBoxLayout(self)
+
+        layout.addWidget(QLabel("产品名称:"))
+        self.name_edit = QLineEdit()
+        self.name_edit.setPlaceholderText("例如：XX 修护面霜 50ml")
+        if self.existing:
+            self.name_edit.setText(self.existing.name or "")
+        elif prefill_name:
+            self.name_edit.setText(prefill_name)
+        layout.addWidget(self.name_edit)
+
+        layout.addWidget(QLabel("别名 (分号分隔，可选):"))
+        self.aliases_edit = QLineEdit()
+        self.aliases_edit.setPlaceholderText("例如：小棕瓶；修护霜")
+        if self.existing and self.existing.aliases:
+            self.aliases_edit.setText(self.existing.aliases)
+        layout.addWidget(self.aliases_edit)
+
+        layout.addWidget(QLabel("分类 (可选):"))
+        self.category_edit = QLineEdit()
+        self.category_edit.setPlaceholderText("例如：护肤")
+        if self.existing and self.existing.category:
+            self.category_edit.setText(self.existing.category)
+        layout.addWidget(self.category_edit)
+
+        layout.addWidget(QLabel("标签 (逗号分隔，可选):"))
+        self.tags_edit = QLineEdit()
+        self.tags_edit.setPlaceholderText("例如：面霜,修护")
+        if self.existing and self.existing.tags:
+            self.tags_edit.setText(self.existing.tags)
+        layout.addWidget(self.tags_edit)
+
+        layout.addWidget(QLabel("产品知识:"))
+        self.content_edit = QTextEdit()
+        self.content_edit.setPlaceholderText(
+            "成分、功效、适用人群、使用方法、注意事项等"
+        )
+        if self.existing and self.existing.content:
+            self.content_edit.setPlainText(self.existing.content)
+        layout.addWidget(self.content_edit)
+
+        self.enabled_cb = QCheckBox("启用")
+        self.enabled_cb.setChecked(
+            bool(self.existing.enabled) if self.existing else True
+        )
+        layout.addWidget(self.enabled_cb)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def get_data(self) -> dict:
+        return {
+            "name": self.name_edit.text().strip(),
+            "aliases": self.aliases_edit.text().strip() or None,
+            "category": self.category_edit.text().strip() or None,
+            "tags": self.tags_edit.text().strip() or None,
+            "content": self.content_edit.toPlainText().strip() or None,
+            "enabled": self.enabled_cb.isChecked(),
+        }
+
+    def accept(self) -> None:
+        data = self.get_data()
+        if not data["name"]:
+            QMessageBox.warning(self, "提示", "产品名称不能为空")
+            return
+        duplicates = [
+            product
+            for product in self.service.find_product_info_by_name(data["name"])
+            if not self.existing or product.id != self.existing.id
+        ]
+        if duplicates:
+            answer = QMessageBox.question(
+                self,
+                "同名产品",
+                f"已有同名产品「{duplicates[0].name}」。\n"
+                "产品名称不要求唯一，仍要保存吗？",
+                QMessageBox.StandardButton.Yes
+                | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        super().accept()
+
+
+class ProductBindDialog(QDialog):
+    """为一个商品链接绑定多个产品。"""
+
+    def __init__(
+        self,
+        service: KnowledgeService,
+        shop_id: int,
+        goods_id: int,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.service = service
+        self.shop_id = shop_id
+        self.goods_id = goods_id
+        self._selected_ids = {
+            product.id
+            for product in service.list_link_products(shop_id, goods_id)
+        }
+        self._new_product_id: Optional[int] = None
+        self.setWindowTitle(f"绑定产品 - 商品 {goods_id}")
+        self.resize(560, 560)
+        self._init_ui()
+        self._refresh_list()
+
+    def _init_ui(self) -> None:
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("搜索产品:"))
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("按名称、别名或分类筛选")
+        self.search_edit.textChanged.connect(self._refresh_list)
+        layout.addWidget(self.search_edit)
+
+        self.list_widget = QListWidget()
+        layout.addWidget(self.list_widget)
+
+        toolbar = QHBoxLayout()
+        self.create_btn = PushButton("新建产品并绑定")
+        self.create_btn.clicked.connect(self._on_create_product)
+        toolbar.addWidget(self.create_btn)
+        toolbar.addStretch()
+        layout.addLayout(toolbar)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _refresh_list(self) -> None:
+        # Remember what the user has ticked before rebuilding the list.
+        for index in range(self.list_widget.count()):
+            item = self.list_widget.item(index)
+            product_id = item.data(Qt.ItemDataRole.UserRole)
+            if item.checkState() == Qt.CheckState.Checked:
+                self._selected_ids.add(product_id)
+            else:
+                self._selected_ids.discard(product_id)
+
+        self.list_widget.clear()
+        products = self.service.list_product_info(self.search_edit.text())
+        for product in products:
+            parts = [product.name]
+            if product.aliases:
+                parts.append(f"别名: {product.aliases}")
+            if product.category:
+                parts.append(product.category)
+            item = QListWidgetItem("  |  ".join(parts))
+            item.setData(Qt.ItemDataRole.UserRole, product.id)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            checked = (
+                product.id in self._selected_ids
+                or product.id == self._new_product_id
+            )
+            item.setCheckState(
+                Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+            )
+            self.list_widget.addItem(item)
+        if self._new_product_id is not None:
+            self._selected_ids.add(self._new_product_id)
+            self._new_product_id = None
+
+    def _on_create_product(self) -> None:
+        dialog = ProductInfoDialog(
+            self.service,
+            prefill_name=self.search_edit.text().strip(),
+            parent=self,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        data = dialog.get_data()
+        product = self.service.create_product_info(
+            name=data["name"],
+            content=data.get("content"),
+            aliases=data.get("aliases"),
+            category=data.get("category"),
+            tags=data.get("tags"),
+            enabled=data.get("enabled", True),
+        )
+        self._new_product_id = product.id
+        self._selected_ids.add(product.id)
+        self.search_edit.clear()
+        self._refresh_list()
+
+    def selected_product_ids(self) -> List[int]:
+        for index in range(self.list_widget.count()):
+            item = self.list_widget.item(index)
+            product_id = item.data(Qt.ItemDataRole.UserRole)
+            if item.checkState() == Qt.CheckState.Checked:
+                self._selected_ids.add(product_id)
+            else:
+                self._selected_ids.discard(product_id)
+        return sorted(self._selected_ids)
+
+
+class ProductFromLinksDialog(QDialog):
+    """预览并确认从现有商品链接生成产品。"""
+
+    def __init__(self, groups: List[Dict], parent=None):
+        super().__init__(parent)
+        self.groups = groups
+        self.setWindowTitle("从商品链接生成产品")
+        self.resize(620, 560)
+        self._init_ui()
+
+    def _init_ui(self) -> None:
+        layout = QVBoxLayout(self)
+        layout.addWidget(
+            QLabel(
+                "按商品名称分组，确认后为每条勾选项创建产品并绑定对应链接。"
+            )
+        )
+        self.list_widget = QListWidget()
+        for group in self.groups:
+            label = (
+                f"{group['name']}    链接 {group['link_count']} 条 / "
+                f"店铺 {group['shop_count']} 个"
+            )
+            if group.get("existing"):
+                label += "    （已有同名产品）"
+            item = QListWidgetItem(label)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(
+                Qt.CheckState.Unchecked
+                if group.get("existing")
+                else Qt.CheckState.Checked
+            )
+            self.list_widget.addItem(item)
+        layout.addWidget(self.list_widget)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def selected_groups(self) -> List[Dict]:
+        selected = []
+        for index, group in enumerate(self.groups):
+            item = self.list_widget.item(index)
+            if item.checkState() == Qt.CheckState.Checked:
+                selected.append(group)
+        return selected
+
+
 class KnowledgeUI(QWidget):
     """知识库管理主界面"""
 
@@ -320,6 +598,7 @@ class KnowledgeUI(QWidget):
 
         # 懒加载标志：只在首次切换到对应标签页时加载数据
         self._product_loaded = False
+        self._product_info_loaded = False
         self._cs_loaded = False
         # 标签缓存，避免重复重建下拉框
         self._last_cs_tags: tuple = ()
@@ -350,22 +629,29 @@ class KnowledgeUI(QWidget):
 
         # SegmentedWidget 标签切换
         self.pivot = SegmentedWidget(self)
-        self.pivot.setFixedWidth(300)
+        self.pivot.setFixedWidth(430)
         self.stacked_widget = QStackedWidget(self)
 
-        # 初始化两个页面
+        # 初始化三个页面
         self._init_product_tab()
+        self._init_product_info_tab()
         self._init_cs_tab()
 
         # 添加页面到 stacked_widget
         self.stacked_widget.addWidget(self.product_tab)
+        self.stacked_widget.addWidget(self.product_info_tab)
         self.stacked_widget.addWidget(self.cs_tab)
 
         # 添加 SegmentedWidget 按钮（带懒加载）
         self.pivot.addItem(
             routeKey="product",
-            text="产品知识",
+            text="商品链接知识",
             onClick=lambda: self._switch_to_product_tab()
+        )
+        self.pivot.addItem(
+            routeKey="product_info",
+            text="产品知识",
+            onClick=lambda: self._switch_to_product_info_tab()
         )
         self.pivot.addItem(
             routeKey="customer_service",
@@ -405,20 +691,34 @@ class KnowledgeUI(QWidget):
         if len(shops) > 0:
             self.shop_combo.setCurrentIndex(0)
             self.current_shop_id = shops[0].id
-            # 懒加载：只刷新当前可见的标签页
-            if self.stacked_widget.currentWidget() == self.product_tab:
-                self._refresh_product_table()
-                self._product_loaded = True
-            else:
-                self._refresh_cs_table()
-                self._cs_loaded = True
+            self._refresh_current_tab()
+
+    def _refresh_current_tab(self) -> None:
+        """懒加载：只刷新当前可见的标签页。"""
+        current = self.stacked_widget.currentWidget()
+        if current == self.product_tab:
+            self._refresh_product_table()
+            self._product_loaded = True
+        elif current == self.product_info_tab:
+            self._refresh_product_info_table()
+            self._product_info_loaded = True
+        else:
+            self._refresh_cs_table()
+            self._cs_loaded = True
 
     def _switch_to_product_tab(self):
-        """切换到产品知识标签页（懒加载）"""
+        """切换到商品链接知识标签页（懒加载）"""
         self.stacked_widget.setCurrentWidget(self.product_tab)
         if not self._product_loaded and self.current_shop_id is not None:
             self._refresh_product_table()
             self._product_loaded = True
+
+    def _switch_to_product_info_tab(self):
+        """切换到产品知识标签页（懒加载）"""
+        self.stacked_widget.setCurrentWidget(self.product_info_tab)
+        if not self._product_info_loaded and self.current_shop_id is not None:
+            self._refresh_product_info_table()
+            self._product_info_loaded = True
 
     def _switch_to_cs_tab(self):
         """切换到客服知识标签页（懒加载）"""
@@ -433,18 +733,13 @@ class KnowledgeUI(QWidget):
         if shop_id is not None:
             self.current_shop_id = shop_id
             self._product_loaded = False
+            self._product_info_loaded = False
             self._cs_loaded = False
             self._last_cs_tags = ()
-            # 只刷新当前可见的标签页
-            if self.stacked_widget.currentWidget() == self.product_tab:
-                self._refresh_product_table()
-                self._product_loaded = True
-            else:
-                self._refresh_cs_table()
-                self._cs_loaded = True
+            self._refresh_current_tab()
 
     def _init_product_tab(self):
-        """初始化产品知识标签页"""
+        """初始化商品链接知识标签页"""
         self.product_tab = QWidget()
         layout = QVBoxLayout(self.product_tab)
         layout.setContentsMargins(0, 8, 0, 0)
@@ -452,7 +747,7 @@ class KnowledgeUI(QWidget):
 
         # 顶部工具栏
         toolbar = QHBoxLayout()
-        self.sync_btn = PrimaryPushButton("同步产品知识")
+        self.sync_btn = PrimaryPushButton("同步商品链接知识")
         self.sync_btn.clicked.connect(self._on_sync_clicked)
         self.clear_btn = PushButton("清空全部")
         self.clear_btn.clicked.connect(self._on_clear_clicked)
@@ -477,10 +772,12 @@ class KnowledgeUI(QWidget):
         progress_layout.addWidget(self.cancel_sync_btn)
         layout.addLayout(progress_layout)
 
-        # 产品表格
+        # 商品链接表格
         self.product_table = TableWidget()
-        self.product_table.setColumnCount(5)
-        self.product_table.setHorizontalHeaderLabels(["商品ID", "商品名称", "价格", "同步时间", "操作"])
+        self.product_table.setColumnCount(6)
+        self.product_table.setHorizontalHeaderLabels(
+            ["商品ID", "商品名称", "价格", "绑定产品", "同步时间", "操作"]
+        )
         self.product_table.setAlternatingRowColors(True)  # 交替行颜色
         self.product_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)  # 选择整行
         self.product_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)  # 单选
@@ -488,10 +785,67 @@ class KnowledgeUI(QWidget):
         self.product_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.product_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self.product_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        self.product_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
-        self.product_table.setColumnWidth(4, 180)  # 操作列固定宽度
+        self.product_table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        self.product_table.setColumnWidth(5, 250)  # 操作列固定宽度
         self.product_table.verticalHeader().setDefaultSectionSize(50)  # 设置默认行高
         layout.addWidget(self.product_table)
+
+    def _init_product_info_tab(self):
+        """初始化全局产品知识标签页"""
+        self.product_info_tab = QWidget()
+        layout = QVBoxLayout(self.product_info_tab)
+        layout.setContentsMargins(0, 8, 0, 0)
+        layout.setSpacing(8)
+
+        toolbar = QHBoxLayout()
+        self.add_product_btn = PrimaryPushButton("新增产品")
+        self.add_product_btn.clicked.connect(self._on_add_product_info)
+        self.import_product_btn = PushButton("批量导入")
+        self.import_product_btn.clicked.connect(self._on_import_products)
+        self.export_product_btn = PushButton("导出")
+        self.export_product_btn.clicked.connect(self._on_export_products)
+        self.template_product_btn = PushButton("下载模板")
+        self.template_product_btn.clicked.connect(self._on_download_product_template)
+        self.generate_product_btn = PushButton("从链接生成")
+        self.generate_product_btn.clicked.connect(self._on_generate_products)
+
+        toolbar.addWidget(self.add_product_btn)
+        toolbar.addWidget(self.import_product_btn)
+        toolbar.addWidget(self.export_product_btn)
+        toolbar.addWidget(self.template_product_btn)
+        toolbar.addWidget(self.generate_product_btn)
+        toolbar.addStretch()
+        layout.addLayout(toolbar)
+
+        self.product_info_table = TableWidget()
+        self.product_info_table.setColumnCount(6)
+        self.product_info_table.setHorizontalHeaderLabels(
+            ["产品名称", "别名", "分类", "关联链接", "更新时间", "操作"]
+        )
+        self.product_info_table.setAlternatingRowColors(True)
+        self.product_info_table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        self.product_info_table.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+        self.product_info_table.verticalHeader().setVisible(False)
+        self.product_info_table.horizontalHeader().setSectionResizeMode(
+            QHeaderView.ResizeMode.Stretch
+        )
+        self.product_info_table.horizontalHeader().setSectionResizeMode(
+            3, QHeaderView.ResizeMode.ResizeToContents
+        )
+        self.product_info_table.horizontalHeader().setSectionResizeMode(
+            5, QHeaderView.ResizeMode.Fixed
+        )
+        self.product_info_table.setColumnWidth(5, 180)
+        self.product_info_table.verticalHeader().setDefaultSectionSize(46)
+        layout.addWidget(self.product_info_table)
+
+        self.product_info_count_label = QLabel("")
+        self.product_info_count_label.setStyleSheet("color: #666;")
+        layout.addWidget(self.product_info_count_label)
 
     def _init_cs_tab(self):
         """初始化客服知识标签页"""
@@ -556,7 +910,7 @@ class KnowledgeUI(QWidget):
         layout.addWidget(self.cs_table)
 
     def _refresh_product_table(self):
-        """刷新产品知识表格"""
+        """刷新商品链接知识表格"""
         if self.current_shop_id is None:
             return
 
@@ -579,14 +933,23 @@ class KnowledgeUI(QWidget):
             item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             self.product_table.setItem(row, 2, item)
 
+            # 绑定产品
+            bound = self.knowledge_service.list_link_products(
+                self.current_shop_id, product.goods_id
+            )
+            bound_text = "、".join(p.name for p in bound) if bound else "未绑定"
+            item = QTableWidgetItem(bound_text)
+            if not bound:
+                item.setForeground(Qt.GlobalColor.gray)
+            self.product_table.setItem(row, 3, item)
+
             # 同步时间
             dt_str = product.last_extracted_at.strftime("%Y-%m-%d %H:%M") if product.last_extracted_at else ""
             item = QTableWidgetItem(dt_str)
             item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.product_table.setItem(row, 3, item)
+            self.product_table.setItem(row, 4, item)
 
-            # 操作按钮 - 详情/编辑 删除
-            # 使用容器放按钮
+            # 操作按钮 - 详情/绑定/删除
             cell_widget = QWidget()
             btn_layout = QHBoxLayout(cell_widget)
             btn_layout.setContentsMargins(4, 4, 4, 4)
@@ -594,13 +957,70 @@ class KnowledgeUI(QWidget):
 
             detail_btn = PushButton("详情")
             detail_btn.clicked.connect(lambda _, r=row: self._view_product(r))
+            bind_btn = PushButton("绑定产品")
+            bind_btn.clicked.connect(
+                lambda _, r=row: self._on_bind_products(r)
+            )
             delete_btn = PushButton("删除")
             delete_btn.clicked.connect(lambda _, r=row: self._on_delete_product(r))
 
             btn_layout.addWidget(detail_btn)
+            btn_layout.addWidget(bind_btn)
             btn_layout.addWidget(delete_btn)
             cell_widget.setLayout(btn_layout)
-            self.product_table.setCellWidget(row, 4, cell_widget)
+            self.product_table.setCellWidget(row, 5, cell_widget)
+
+    def _refresh_product_info_table(self):
+        """刷新全局产品知识表格"""
+        products = self.knowledge_service.list_product_info()
+        self.product_info_table.setRowCount(len(products))
+
+        for row, product in enumerate(products):
+            item = QTableWidgetItem(product.name)
+            self.product_info_table.setItem(row, 0, item)
+
+            item = QTableWidgetItem(product.aliases or "")
+            self.product_info_table.setItem(row, 1, item)
+
+            item = QTableWidgetItem(product.category or "")
+            item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.product_info_table.setItem(row, 2, item)
+
+            link_count = self.knowledge_service.count_links_for_product(
+                product.id
+            )
+            item = QTableWidgetItem(str(link_count))
+            item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.product_info_table.setItem(row, 3, item)
+
+            dt_str = (
+                product.updated_at.strftime("%Y-%m-%d %H:%M")
+                if product.updated_at else ""
+            )
+            item = QTableWidgetItem(dt_str)
+            item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.product_info_table.setItem(row, 4, item)
+
+            cell_widget = QWidget()
+            btn_layout = QHBoxLayout(cell_widget)
+            btn_layout.setContentsMargins(4, 4, 4, 4)
+            btn_layout.setSpacing(4)
+            edit_btn = PushButton("编辑")
+            edit_btn.clicked.connect(
+                lambda _, pid=product.id: self._on_edit_product_info(pid)
+            )
+            delete_btn = PushButton("删除")
+            delete_btn.clicked.connect(
+                lambda _, pid=product.id: self._on_delete_product_info(pid)
+            )
+            btn_layout.addWidget(edit_btn)
+            btn_layout.addWidget(delete_btn)
+            cell_widget.setLayout(btn_layout)
+            self.product_info_table.setCellWidget(row, 5, cell_widget)
+
+        self.product_info_count_label.setText(
+            f"共 {len(products)} 条产品知识"
+        )
 
     def _refresh_cs_table(self):
         """刷新客服知识表格"""
@@ -718,14 +1138,14 @@ class KnowledgeUI(QWidget):
             data = dialog.get_data()
             # 更新
             if product.extracted_content != data["extracted_content"] or product.goods_name != data["goods_name"]:
-                with self.knowledge_service.get_session() as session:
-                    prod = session.get(ProductKnowledge, product.id)
-                    if prod:
-                        prod.goods_name = data["goods_name"]
-                        prod.extracted_content = data["extracted_content"]
-                        session.commit()
-                        self._show_message("success", "更新成功")
-                        self._refresh_product_table()
+                self.knowledge_service.add_or_update_product(
+                    shop_id=self.current_shop_id,
+                    goods_id=goods_id,
+                    goods_name=data["goods_name"],
+                    extracted_content=data["extracted_content"],
+                )
+                self._show_message("success", "更新成功")
+                self._refresh_product_table()
 
     def _on_delete_product(self, row: int):
         """删除产品"""
@@ -750,14 +1170,200 @@ class KnowledgeUI(QWidget):
             else:
                 self._show_message("error", "删除失败")
 
+    def _on_bind_products(self, row: int):
+        """为一个商品链接绑定/解绑产品。"""
+        goods_id = int(self.product_table.item(row, 0).text())
+        dialog = ProductBindDialog(
+            self.knowledge_service,
+            self.current_shop_id,
+            goods_id,
+            self,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        product_ids = dialog.selected_product_ids()
+        self.knowledge_service.set_link_products(
+            self.current_shop_id, goods_id, product_ids
+        )
+        self._show_message("success", f"已绑定 {len(product_ids)} 个产品")
+        self._refresh_product_table()
+
+    def _on_add_product_info(self):
+        dialog = ProductInfoDialog(self.knowledge_service, parent=self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        data = dialog.get_data()
+        self.knowledge_service.create_product_info(
+            name=data["name"],
+            content=data.get("content"),
+            aliases=data.get("aliases"),
+            category=data.get("category"),
+            tags=data.get("tags"),
+            enabled=data.get("enabled", True),
+        )
+        self._show_message("success", "产品已创建")
+        self._refresh_product_info_table()
+
+    def _on_edit_product_info(self, product_id: int):
+        product = self.knowledge_service.get_product_info(product_id)
+        if product is None:
+            self._show_message("error", "产品不存在")
+            return
+        dialog = ProductInfoDialog(
+            self.knowledge_service, existing=product, parent=self
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        data = dialog.get_data()
+        self.knowledge_service.update_product_info(product_id, **data)
+        self._show_message("success", "产品已更新")
+        self._refresh_product_info_table()
+        if self._product_loaded:
+            self._refresh_product_table()
+
+    def _on_delete_product_info(self, product_id: int):
+        product = self.knowledge_service.get_product_info(product_id)
+        if product is None:
+            return
+        confirm = QMessageBox.question(
+            self,
+            "确认删除",
+            f"确定要删除产品 «{product.name}» 吗？\n\n"
+            "关联的商品链接不会被删除，只会解除绑定。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if confirm != QMessageBox.StandardButton.Yes:
+            return
+        if self.knowledge_service.delete_product_info(product_id):
+            self._show_message("success", "产品已删除")
+            self._refresh_product_info_table()
+            if self._product_loaded:
+                self._refresh_product_table()
+        else:
+            self._show_message("error", "删除失败")
+
+    def _on_import_products(self):
+        filepath, _ = QFileDialog.getOpenFileName(
+            self, "导入产品知识", "", "Excel 文件 (*.xlsx *.xls)"
+        )
+        if not filepath:
+            return
+        try:
+            parsed = product_io.parse_workbook(filepath)
+        except Exception as exc:
+            logger.error(f"产品知识解析失败: error_type={type(exc).__name__}")
+            self._show_message("error", "文件解析失败，请检查格式")
+            return
+        if not parsed.header_recognized:
+            self._show_message(
+                "error", "未识别表头，第一列需要是「产品名称」"
+            )
+            return
+
+        created = 0
+        updated = 0
+        for row in parsed.rows:
+            existing = self.knowledge_service.find_product_info_by_name(
+                row["name"]
+            )
+            if len(existing) == 1:
+                self.knowledge_service.update_product_info(
+                    existing[0].id,
+                    content=row.get("content"),
+                    aliases=row.get("aliases"),
+                    category=row.get("category"),
+                    tags=row.get("tags"),
+                    enabled=row.get("enabled", True),
+                )
+                updated += 1
+            else:
+                self.knowledge_service.create_product_info(
+                    name=row["name"],
+                    content=row.get("content"),
+                    aliases=row.get("aliases"),
+                    category=row.get("category"),
+                    tags=row.get("tags"),
+                    enabled=row.get("enabled", True),
+                    source="import",
+                )
+                created += 1
+
+        self._refresh_product_info_table()
+        message = (
+            f"导入完成：新增 {created} 条，更新 {updated} 条"
+        )
+        if parsed.skipped:
+            message += f"，跳过 {parsed.skipped_count} 条"
+        self._show_message("success", message)
+        if parsed.skipped:
+            QMessageBox.information(
+                self, "跳过的行", parsed.describe_skipped()
+            )
+
+    def _on_export_products(self):
+        products = self.knowledge_service.list_product_info()
+        if not products:
+            self._show_message("warning", "没有产品知识可导出")
+            return
+        default_name = (
+            f"产品知识_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+        )
+        filepath, _ = QFileDialog.getSaveFileName(
+            self, "导出产品知识", default_name, "Excel 文件 (*.xlsx)"
+        )
+        if not filepath:
+            return
+        try:
+            count = product_io.export_workbook(filepath, products)
+        except Exception as exc:
+            logger.error(f"产品知识导出失败: error_type={type(exc).__name__}")
+            self._show_message("error", "导出失败")
+            return
+        self._show_message("success", f"已导出 {count} 条产品知识")
+
+    def _on_download_product_template(self):
+        filepath, _ = QFileDialog.getSaveFileName(
+            self, "保存导入模板", "产品知识导入模板.xlsx", "Excel 文件 (*.xlsx)"
+        )
+        if not filepath:
+            return
+        try:
+            product_io.write_template(filepath)
+            self._show_message("success", "模板已保存")
+        except Exception as exc:
+            logger.error(f"产品知识模板生成失败: error_type={type(exc).__name__}")
+            self._show_message("error", "模板生成失败")
+
+    def _on_generate_products(self):
+        if self.current_shop_id is None:
+            self._show_message("warning", "请先选择店铺")
+            return
+        groups = self.knowledge_service.preview_products_from_links(
+            self.current_shop_id
+        )
+        if not groups:
+            self._show_message("warning", "当前店铺没有商品链接")
+            return
+        dialog = ProductFromLinksDialog(groups, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        selected = dialog.selected_groups()
+        if not selected:
+            return
+        created = self.knowledge_service.create_products_from_groups(selected)
+        self._show_message("success", f"已创建 {created} 个产品并绑定链接")
+        self._refresh_product_info_table()
+        if self._product_loaded:
+            self._refresh_product_table()
+
     def _on_clear_clicked(self):
-        """清空全部产品知识"""
+        """清空全部商品链接知识"""
         if self.current_shop_id is None:
             return
 
         confirm = QMessageBox.question(
             self, "确认清空",
-            f"确定要清空当前店铺的所有产品知识吗？\n\n清空后无法恢复，请谨慎操作。",
+            f"确定要清空当前店铺的所有商品链接知识吗？\n\n清空后无法恢复，请谨慎操作。",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if confirm == QMessageBox.StandardButton.Yes:

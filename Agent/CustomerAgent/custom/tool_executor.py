@@ -19,6 +19,7 @@ logger = get_logger("ToolExecutor")
 READ_ONLY_TOOL_NAMES = {
     "get_shop_products",
     "get_product_knowledge",
+    "search_product_knowledge",
     "search_customer_service_knowledge",
 }
 

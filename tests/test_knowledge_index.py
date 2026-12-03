@@ -92,6 +92,49 @@ class KnowledgeIndexTests(unittest.TestCase):
         results = store.search(1, "customer_service", [1.0] * 8, 5)
         self.assertEqual(results[0][0], chunks[0].id)
 
+    def test_product_info_indexes_globally_and_respects_allowlist(self):
+        service = self._service()
+        product = service.create_product_info(
+            name="敏感肌修护面霜", content="适合敏感肌，修护屏障"
+        )
+        indexer = KnowledgeIndexService(
+            self.engine,
+            self.sessions,
+            config_getter=lambda: {
+                "enabled": True,
+                "api_key": "test",
+                "model_name": "fake-embedding",
+                "dimensions": 8,
+            },
+            client_factory=lambda config: FakeEmbeddingClient(),
+        )
+        self.addCleanup(indexer.close)
+
+        self.assertTrue(
+            indexer.index_product_info(product.id, FakeEmbeddingClient())
+        )
+
+        with self.sessions() as session:
+            chunk = session.scalars(
+                select(KnowledgeChunk).where(
+                    KnowledgeChunk.knowledge_type == "product_info",
+                    KnowledgeChunk.knowledge_id == product.id,
+                )
+            ).first()
+        self.assertIsNotNone(chunk)
+        self.assertIsNone(chunk.shop_id)
+        self.assertEqual(chunk.status, "indexed")
+
+        hit = indexer.search_vectors(
+            1, "敏感肌面霜", 5, product_ids={product.id}
+        )
+        self.assertEqual(hit["product_info"], [product.id])
+
+        miss = indexer.search_vectors(
+            1, "敏感肌面霜", 5, product_ids=set()
+        )
+        self.assertEqual(miss["product_info"], [])
+
     def test_delete_source_removes_chunks_and_vectors(self):
         service = self._service()
         cs = service.add_customer_service(1, "退货地址", "请寄回售后地址")

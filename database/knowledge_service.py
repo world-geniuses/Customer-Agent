@@ -11,7 +11,15 @@ from sqlalchemy import select, update, case, func, and_, or_
 from sqlalchemy.orm import Session
 import jieba
 from utils.logger_loguru import get_logger
-from database.models import Base, Channel, ProductKnowledge, CustomerServiceKnowledge, Shop
+from database.models import (
+    Base,
+    Channel,
+    CustomerServiceKnowledge,
+    Product,
+    ProductKnowledge,
+    ProductLinkBinding,
+    Shop,
+)
 from database.db_manager import db_manager
 from database.knowledge_fts import KnowledgeFTS
 from database.knowledge_index import KnowledgeIndexService
@@ -29,12 +37,14 @@ class KnowledgeService:
         # 确保知识库相关的表存在
         Base.metadata.create_all(db_manager.engine)
         self._ensure_customer_service_columns(db_manager.engine)
+        self._ensure_chunk_shop_nullable(db_manager.engine)
         # FTS5 索引是可选增强；不可用时检索自动回退 LIKE。
         self._fts = KnowledgeFTS(db_manager.engine)
         # 向量索引是派生数据；未启用 embedding 时提交会被忽略。
         self._indexer = KnowledgeIndexService(
             db_manager.engine, self.session_factory
         )
+        self._product_match_cache = None
         logger.info("KnowledgeService 初始化成功，复用全局数据库连接")
 
     @staticmethod
@@ -66,6 +76,89 @@ class KnowledgeService:
         except Exception as exc:
             logger.warning(
                 "知识库字段迁移跳过: "
+                f"error_type={type(exc).__name__}"
+            )
+
+    @staticmethod
+    def _ensure_chunk_shop_nullable(engine) -> None:
+        """Allow global product chunks (shop_id NULL) on older databases.
+
+        SQLite cannot drop NOT NULL in place, so rebuild the derived table.
+        Chunk ids are preserved, which keeps existing vector rowids valid.
+        """
+        ddl = (
+            "CREATE TABLE knowledge_chunks_new ("
+            "id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT, "
+            "knowledge_type VARCHAR(32) NOT NULL, "
+            "knowledge_id INTEGER NOT NULL, "
+            "shop_id INTEGER, "
+            "chunk_index INTEGER NOT NULL DEFAULT 0, "
+            "title VARCHAR(255), "
+            "content TEXT NOT NULL, "
+            "tags VARCHAR(255), "
+            "enabled BOOLEAN NOT NULL DEFAULT 1, "
+            "content_hash VARCHAR(64), "
+            "embedding_model VARCHAR(128), "
+            "embedding_dim INTEGER, "
+            "status VARCHAR(32) NOT NULL DEFAULT 'pending', "
+            "created_at DATETIME, "
+            "updated_at DATETIME, "
+            "CONSTRAINT uix_knowledge_chunk_source_index "
+            "UNIQUE (knowledge_type, knowledge_id, chunk_index), "
+            "FOREIGN KEY(shop_id) REFERENCES shops (id) ON DELETE CASCADE"
+            ")"
+        )
+        try:
+            with engine.connect() as connection:
+                rows = connection.exec_driver_sql(
+                    "PRAGMA table_info(knowledge_chunks)"
+                ).fetchall()
+            if not rows:
+                return
+            shop_column = next(
+                (row for row in rows if row[1] == "shop_id"), None
+            )
+            if shop_column is None or not shop_column[3]:
+                return
+
+            with engine.begin() as connection:
+                # Clear leftovers from an interrupted earlier migration.
+                connection.exec_driver_sql(
+                    "DROP TABLE IF EXISTS knowledge_chunks_new"
+                )
+                connection.exec_driver_sql(
+                    "DROP TABLE IF EXISTS knowledge_chunks_legacy"
+                )
+                connection.exec_driver_sql(
+                    "ALTER TABLE knowledge_chunks "
+                    "RENAME TO knowledge_chunks_legacy"
+                )
+                connection.exec_driver_sql(ddl)
+                connection.exec_driver_sql(
+                    "INSERT INTO knowledge_chunks_new ("
+                    "id, knowledge_type, knowledge_id, shop_id, chunk_index, "
+                    "title, content, tags, enabled, content_hash, "
+                    "embedding_model, embedding_dim, status, "
+                    "created_at, updated_at) "
+                    "SELECT id, knowledge_type, knowledge_id, shop_id, "
+                    "chunk_index, title, content, tags, enabled, content_hash, "
+                    "embedding_model, embedding_dim, status, "
+                    "created_at, updated_at FROM knowledge_chunks_legacy"
+                )
+                connection.exec_driver_sql("DROP TABLE knowledge_chunks_legacy")
+                connection.exec_driver_sql(
+                    "ALTER TABLE knowledge_chunks_new "
+                    "RENAME TO knowledge_chunks"
+                )
+                connection.exec_driver_sql(
+                    "CREATE INDEX IF NOT EXISTS "
+                    "ix_knowledge_chunks_shop_type_status "
+                    "ON knowledge_chunks (shop_id, knowledge_type, status)"
+                )
+            logger.info("知识库分块表迁移完成: shop_id 允许为空")
+        except Exception as exc:
+            logger.warning(
+                "知识库分块表迁移跳过: "
                 f"error_type={type(exc).__name__}"
             )
 
@@ -211,6 +304,7 @@ class KnowledgeService:
             result = session.scalar(stmt)
             self._index_product(result)
             self._indexer.submit_product(result.id)
+            self.auto_bind_link(result)
             logger.info(f"产品知识保存成功: shop_id={shop_id}, goods_id={goods_id}")
             return result
 
@@ -278,11 +372,14 @@ class KnowledgeService:
             return True
 
     def delete_product(self, product_id: int) -> bool:
-        """删除产品知识"""
+        """删除商品链接知识（不影响全局产品）"""
         with self.get_session() as session:
             product = session.get(ProductKnowledge, product_id)
             if not product:
                 return False
+            session.query(ProductLinkBinding).filter(
+                ProductLinkBinding.product_knowledge_id == int(product_id)
+            ).delete(synchronize_session=False)
             session.delete(product)
             session.commit()
             self._fts.delete_product(product_id)
@@ -293,6 +390,18 @@ class KnowledgeService:
     def clear_products_by_shop(self, shop_id: int) -> int:
         """清空店铺所有产品知识，返回删除数量"""
         with self.get_session() as session:
+            link_ids = [
+                row[0]
+                for row in session.execute(
+                    select(ProductKnowledge.id).where(
+                        ProductKnowledge.shop_id == int(shop_id)
+                    )
+                ).fetchall()
+            ]
+            if link_ids:
+                session.query(ProductLinkBinding).filter(
+                    ProductLinkBinding.product_knowledge_id.in_(link_ids)
+                ).delete(synchronize_session=False)
             count = session.query(ProductKnowledge).filter(
                 ProductKnowledge.shop_id == shop_id
             ).delete()
@@ -301,6 +410,484 @@ class KnowledgeService:
             self._indexer.delete_shop_type(shop_id, "product")
             logger.info(f"清空店铺产品知识: shop_id={shop_id}, deleted={count}")
             return count
+
+    # ========== 产品知识（全局，跨店铺共享） ==========
+
+    @staticmethod
+    def _normalize_product_name(value: Any) -> str:
+        return " ".join(str(value or "").split()).lower()
+
+    @staticmethod
+    def _alias_tokens(value: Any) -> set[str]:
+        if not value:
+            return set()
+        import re
+
+        parts = re.split(r"[;；,，、\n\r]+", str(value))
+        return {
+            KnowledgeService._normalize_product_name(part)
+            for part in parts
+            if part.strip()
+        }
+
+    @staticmethod
+    def _product_info_hash(
+        name: str, content: str, aliases: Optional[str]
+    ) -> str:
+        raw = "\n".join((name or "", content or "", aliases or ""))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def _index_product_info(self, product: Optional[Product]) -> None:
+        if product is None:
+            return
+        self._fts.index_product_info(
+            product.id,
+            product.name,
+            product.content,
+            product.aliases,
+            product.tags,
+            bool(product.enabled),
+        )
+        self._indexer.submit_product_info(product.id)
+
+    def _invalidate_product_cache(self) -> None:
+        self._product_match_cache = None
+
+    def _product_match_index(self) -> List[Any]:
+        """Cached (id, normalized name, alias tokens) for auto-binding."""
+        if self._product_match_cache is None:
+            with self.get_session() as session:
+                products = session.scalars(
+                    select(Product).where(Product.enabled == True)
+                ).all()
+            self._product_match_cache = [
+                (
+                    product.id,
+                    self._normalize_product_name(product.name),
+                    self._alias_tokens(product.aliases),
+                )
+                for product in products
+            ]
+        return self._product_match_cache
+
+    def get_product_info(self, product_id: int) -> Optional[Product]:
+        with self.get_session() as session:
+            return session.get(Product, int(product_id))
+
+    def list_product_info(
+        self, query: Optional[str] = None
+    ) -> List[Product]:
+        with self.get_session() as session:
+            stmt = select(Product)
+            if query and query.strip():
+                like = f"%{query.strip()}%"
+                stmt = stmt.where(
+                    or_(
+                        Product.name.like(like),
+                        Product.aliases.like(like),
+                        Product.category.like(like),
+                    )
+                )
+            stmt = stmt.order_by(Product.name.asc())
+            return list(session.scalars(stmt))
+
+    def find_product_info_by_name(self, name: str) -> List[Product]:
+        """Return products whose name or alias equals ``name`` exactly."""
+        target = self._normalize_product_name(name)
+        if not target:
+            return []
+        matches = []
+        for product_id, norm_name, aliases in self._product_match_index():
+            if target == norm_name or target in aliases:
+                product = self.get_product_info(product_id)
+                if product is not None:
+                    matches.append(product)
+        return matches
+
+    def count_product_info(self) -> int:
+        with self.get_session() as session:
+            return session.query(Product).count()
+
+    def count_links_for_product(self, product_id: int) -> int:
+        with self.get_session() as session:
+            return int(
+                session.query(ProductLinkBinding)
+                .filter(ProductLinkBinding.product_id == int(product_id))
+                .count()
+            )
+
+    def create_product_info(
+        self,
+        name: str,
+        content: Optional[str] = None,
+        aliases: Optional[str] = None,
+        category: Optional[str] = None,
+        tags: Optional[str] = None,
+        enabled: bool = True,
+        source: str = "manual",
+        auto_bind: bool = True,
+    ) -> Product:
+        with self.get_session() as session:
+            product = Product(
+                name=name,
+                content=content,
+                aliases=aliases,
+                category=category,
+                tags=tags,
+                enabled=enabled,
+                source=source,
+                content_hash=self._product_info_hash(
+                    name, content or "", aliases
+                ),
+            )
+            session.add(product)
+            session.commit()
+            product_id = product.id
+        self._invalidate_product_cache()
+        product = self.get_product_info(product_id)
+        self._index_product_info(product)
+        if auto_bind:
+            self.auto_bind_links_for_product(product_id)
+        logger.info(f"产品知识创建成功: id={product_id}, name={name}")
+        return product
+
+    def update_product_info(
+        self,
+        product_id: int,
+        **fields: Any,
+    ) -> Optional[Product]:
+        allowed = {
+            "name", "content", "aliases", "category",
+            "tags", "enabled",
+        }
+        values = {key: value for key, value in fields.items() if key in allowed}
+        if not values:
+            return self.get_product_info(product_id)
+        with self.get_session() as session:
+            product = session.get(Product, int(product_id))
+            if product is None:
+                return None
+            for key, value in values.items():
+                setattr(product, key, value)
+            product.content_hash = self._product_info_hash(
+                product.name, product.content or "", product.aliases
+            )
+            session.commit()
+        self._invalidate_product_cache()
+        product = self.get_product_info(product_id)
+        self._index_product_info(product)
+        logger.info(f"产品知识更新成功: id={product_id}")
+        return product
+
+    def delete_product_info(self, product_id: int) -> bool:
+        with self.get_session() as session:
+            product = session.get(Product, int(product_id))
+            if product is None:
+                return False
+            session.query(ProductLinkBinding).filter(
+                ProductLinkBinding.product_id == int(product_id)
+            ).delete(synchronize_session=False)
+            session.delete(product)
+            session.commit()
+        self._invalidate_product_cache()
+        self._fts.delete_product_info(int(product_id))
+        self._indexer.submit_delete_product_info(int(product_id))
+        logger.info(f"产品知识删除成功: id={product_id}")
+        return True
+
+    # ----- 链接与产品绑定 -----
+
+    def bind_product(
+        self, shop_id: int, goods_id: int, product_id: int
+    ) -> bool:
+        with self.get_session() as session:
+            link = session.scalar(
+                select(ProductKnowledge).where(
+                    and_(
+                        ProductKnowledge.shop_id == int(shop_id),
+                        ProductKnowledge.goods_id == int(goods_id),
+                    )
+                )
+            )
+            product = session.get(Product, int(product_id))
+            if link is None or product is None:
+                return False
+            exists = session.scalar(
+                select(ProductLinkBinding).where(
+                    and_(
+                        ProductLinkBinding.product_id == int(product_id),
+                        ProductLinkBinding.product_knowledge_id == link.id,
+                    )
+                )
+            )
+            if exists is None:
+                session.add(
+                    ProductLinkBinding(
+                        product_id=int(product_id),
+                        product_knowledge_id=link.id,
+                    )
+                )
+                session.commit()
+        return True
+
+    def unbind_product(
+        self, shop_id: int, goods_id: int, product_id: int
+    ) -> bool:
+        with self.get_session() as session:
+            link = session.scalar(
+                select(ProductKnowledge).where(
+                    and_(
+                        ProductKnowledge.shop_id == int(shop_id),
+                        ProductKnowledge.goods_id == int(goods_id),
+                    )
+                )
+            )
+            if link is None:
+                return False
+            deleted = session.query(ProductLinkBinding).filter(
+                and_(
+                    ProductLinkBinding.product_id == int(product_id),
+                    ProductLinkBinding.product_knowledge_id == link.id,
+                )
+            ).delete(synchronize_session=False)
+            session.commit()
+        return bool(deleted)
+
+    def set_link_products(
+        self,
+        shop_id: int,
+        goods_id: int,
+        product_ids: List[int],
+    ) -> int:
+        """Replace all product bindings of one link."""
+        wanted = {int(value) for value in product_ids}
+        with self.get_session() as session:
+            link = session.scalar(
+                select(ProductKnowledge).where(
+                    and_(
+                        ProductKnowledge.shop_id == int(shop_id),
+                        ProductKnowledge.goods_id == int(goods_id),
+                    )
+                )
+            )
+            if link is None:
+                return 0
+            current = session.scalars(
+                select(ProductLinkBinding).where(
+                    ProductLinkBinding.product_knowledge_id == link.id
+                )
+            ).all()
+            existing_ids = {row.product_id for row in current}
+            for row in current:
+                if row.product_id not in wanted:
+                    session.delete(row)
+            valid_ids = {
+                row[0]
+                for row in session.execute(
+                    select(Product.id).where(Product.id.in_(wanted))
+                ).fetchall()
+            } if wanted else set()
+            for product_id in valid_ids - existing_ids:
+                session.add(
+                    ProductLinkBinding(
+                        product_id=product_id,
+                        product_knowledge_id=link.id,
+                    )
+                )
+            session.commit()
+            return len(valid_ids)
+
+    def list_link_products(
+        self,
+        shop_id: int,
+        goods_id: int,
+        *,
+        enabled_only: bool = False,
+    ) -> List[Product]:
+        with self.get_session() as session:
+            link = session.scalar(
+                select(ProductKnowledge).where(
+                    and_(
+                        ProductKnowledge.shop_id == int(shop_id),
+                        ProductKnowledge.goods_id == int(goods_id),
+                    )
+                )
+            )
+            if link is None:
+                return []
+            stmt = (
+                select(Product)
+                .join(
+                    ProductLinkBinding,
+                    ProductLinkBinding.product_id == Product.id,
+                )
+                .where(ProductLinkBinding.product_knowledge_id == link.id)
+            )
+            if enabled_only:
+                stmt = stmt.where(Product.enabled == True)
+            rows = session.scalars(stmt.order_by(Product.name.asc())).all()
+            return list(rows)
+
+    def list_product_links(self, product_id: int) -> List[ProductKnowledge]:
+        with self.get_session() as session:
+            rows = session.scalars(
+                select(ProductKnowledge)
+                .join(
+                    ProductLinkBinding,
+                    ProductLinkBinding.product_knowledge_id
+                    == ProductKnowledge.id,
+                )
+                .where(ProductLinkBinding.product_id == int(product_id))
+                .order_by(ProductKnowledge.shop_id, ProductKnowledge.goods_id)
+            ).all()
+            return list(rows)
+
+    def list_product_ids_for_shop(self, shop_id: int) -> set[int]:
+        """Enabled products bound to at least one link of the shop."""
+        with self.get_session() as session:
+            rows = session.execute(
+                select(ProductLinkBinding.product_id)
+                .join(
+                    ProductKnowledge,
+                    ProductKnowledge.id
+                    == ProductLinkBinding.product_knowledge_id,
+                )
+                .join(Product, Product.id == ProductLinkBinding.product_id)
+                .where(
+                    and_(
+                        ProductKnowledge.shop_id == int(shop_id),
+                        Product.enabled == True,
+                    )
+                )
+            ).fetchall()
+            return {int(row[0]) for row in rows}
+
+    def list_product_info_for_shop(self, shop_id: int) -> List[Product]:
+        ids = self.list_product_ids_for_shop(shop_id)
+        if not ids:
+            return []
+        with self.get_session() as session:
+            rows = session.scalars(
+                select(Product)
+                .where(Product.id.in_(ids))
+                .order_by(Product.name.asc())
+            ).all()
+            return list(rows)
+
+    def auto_bind_link(self, link: Optional[ProductKnowledge]) -> int:
+        """Bind a link to a product when name/alias matches exactly one."""
+        if link is None:
+            return 0
+        with self.get_session() as session:
+            exists = session.scalar(
+                select(ProductLinkBinding).where(
+                    ProductLinkBinding.product_knowledge_id == link.id
+                )
+            )
+            if exists is not None:
+                return 0
+        target = self._normalize_product_name(link.goods_name)
+        if not target:
+            return 0
+        matches = [
+            product_id
+            for product_id, name, aliases in self._product_match_index()
+            if target == name or target in aliases
+        ]
+        if len(matches) != 1:
+            return 0
+        return 1 if self.bind_product(
+            link.shop_id, link.goods_id, matches[0]
+        ) else 0
+
+    def auto_bind_links_for_product(self, product_id: int) -> int:
+        """Bind unbound links whose name/alias equals this product exactly."""
+        product = self.get_product_info(product_id)
+        if product is None:
+            return 0
+        targets = {self._normalize_product_name(product.name)}
+        targets |= self._alias_tokens(product.aliases)
+        targets.discard("")
+        if not targets:
+            return 0
+        with self.get_session() as session:
+            bound_link_ids = select(ProductLinkBinding.product_knowledge_id)
+            links = session.scalars(
+                select(ProductKnowledge).where(
+                    ProductKnowledge.id.not_in(bound_link_ids)
+                )
+            ).all()
+        bound = 0
+        for link in links:
+            if self._normalize_product_name(link.goods_name) in targets:
+                if self.bind_product(
+                    link.shop_id, link.goods_id, product_id
+                ):
+                    bound += 1
+        return bound
+
+    # ----- 从现有链接生成产品（预览 + 确认） -----
+
+    def preview_products_from_links(
+        self, shop_id: Optional[int] = None
+    ) -> List[Dict[str, Any]]:
+        with self.get_session() as session:
+            stmt = select(ProductKnowledge).order_by(
+                ProductKnowledge.goods_name.asc()
+            )
+            if shop_id is not None:
+                stmt = stmt.where(ProductKnowledge.shop_id == int(shop_id))
+            links = list(session.scalars(stmt))
+            existing_names = {
+                self._normalize_product_name(row[0])
+                for row in session.execute(select(Product.name)).fetchall()
+            }
+
+        groups: Dict[str, Dict[str, Any]] = {}
+        for link in links:
+            key = self._normalize_product_name(link.goods_name)
+            if not key:
+                continue
+            group = groups.setdefault(
+                key,
+                {
+                    "name": link.goods_name.strip(),
+                    "shop_ids": set(),
+                    "links": [],
+                },
+            )
+            group["shop_ids"].add(link.shop_id)
+            group["links"].append((link.shop_id, link.goods_id))
+
+        preview = []
+        for key, group in groups.items():
+            preview.append(
+                {
+                    "name": group["name"],
+                    "link_count": len(group["links"]),
+                    "shop_count": len(group["shop_ids"]),
+                    "existing": key in existing_names,
+                    "links": group["links"],
+                }
+            )
+        preview.sort(key=lambda item: (-item["link_count"], item["name"]))
+        return preview
+
+    def create_products_from_groups(
+        self, groups: List[Dict[str, Any]]
+    ) -> int:
+        created = 0
+        for group in groups:
+            name = str(group.get("name") or "").strip()
+            if not name:
+                continue
+            product = self.create_product_info(
+                name=name, source="from_link", auto_bind=False
+            )
+            for shop_id, goods_id in group.get("links", []):
+                self.bind_product(shop_id, goods_id, product.id)
+            created += 1
+        return created
 
     # ========== 客服知识 ==========
 
@@ -513,8 +1100,11 @@ class KnowledgeService:
         """Rebuild vector chunks/embeddings for one shop or all knowledge."""
         if shop_id is None:
             self._indexer.rebuild_all()
-        else:
-            self._indexer.rebuild_shop(shop_id)
+            return
+        self._indexer.rebuild_shop(shop_id)
+        # 产品知识是全局分块，但按店铺重建时也应刷新该店铺绑定的产品。
+        for product in self.list_product_info_for_shop(shop_id):
+            self._indexer.index_product_info(product.id)
 
     def knowledge_index_status(self) -> Dict[str, int]:
         """Return chunk counts by status (pending/indexing/indexed/failed)."""
@@ -621,6 +1211,54 @@ class KnowledgeService:
         return list(session.scalars(stmt))
 
     @staticmethod
+    def _product_info_by_ids(
+        session: Session, ids: List[int]
+    ) -> List[Product]:
+        if not ids:
+            return []
+        rows = session.scalars(
+            select(Product).where(
+                and_(
+                    Product.id.in_(ids),
+                    Product.enabled == True,
+                )
+            )
+        ).all()
+        by_id = {row.id: row for row in rows}
+        return [by_id[item_id] for item_id in ids if item_id in by_id]
+
+    @staticmethod
+    def _search_product_info_like(
+        session: Session,
+        allowed_ids: set[int],
+        query: str,
+        limit: int,
+    ) -> List[Product]:
+        if not allowed_ids:
+            return []
+        conditions = [
+            Product.id.in_(allowed_ids),
+            Product.enabled == True,
+        ]
+        for word in jieba.cut_for_search(query.strip()):
+            if len(word.strip()) >= 2:
+                conditions.append(
+                    or_(
+                        Product.name.contains(word),
+                        Product.content.contains(word),
+                        Product.aliases.contains(word),
+                        Product.tags.contains(word),
+                    )
+                )
+        stmt = (
+            select(Product)
+            .where(and_(*conditions))
+            .order_by(Product.updated_at.desc())
+            .limit(limit)
+        )
+        return list(session.scalars(stmt))
+
+    @staticmethod
     def _search_customer_service_like(
         session: Session,
         shop_id: int,
@@ -648,6 +1286,41 @@ class KnowledgeService:
         )
         return list(session.scalars(stmt))
 
+    def search_product_info(
+        self,
+        shop_id: int,
+        query: str,
+        limit: int = 10,
+        channel_name: Optional[str] = None,
+    ) -> List[Product]:
+        """Search global product knowledge bound to the current shop."""
+        db_shop_id = self._resolve_shop_id(shop_id, channel_name=channel_name)
+        if db_shop_id is None or not (query or "").strip():
+            return []
+        bound_ids = self.list_product_ids_for_shop(db_shop_id)
+        if not bound_ids:
+            return []
+
+        self._fts.ensure_index()
+        ids: Optional[List[int]] = None
+        if self._fts.available:
+            ids = self._fts.search_global(
+                query, limit, "product_info", bound_ids
+            )
+        if self._indexer.is_enabled():
+            vector_ids = self._indexer.search_vectors(
+                db_shop_id,
+                query,
+                max(limit * 3, 20),
+                product_ids=bound_ids,
+            )
+            ids = self._rrf(ids, vector_ids.get("product_info"), limit)
+        with self.get_session() as session:
+            products = self._product_info_by_ids(session, ids or [])
+            return products or self._search_product_info_like(
+                session, bound_ids, query, limit
+            )
+
     def search_knowledge(
         self,
         shop_id: int,
@@ -674,12 +1347,14 @@ class KnowledgeService:
 
         Returns:
             {
-                "product_knowledge": [...],
+                "product_knowledge": [...],   # 商品链接知识
+                "products": [...],            # 全局产品知识
                 "customer_service_knowledge": [...],
             }
         """
         result = {
             "product_knowledge": [],
+            "products": [],
             "customer_service_knowledge": [],
         }
 
@@ -689,47 +1364,69 @@ class KnowledgeService:
             return result
 
         with self.get_session() as session:
-            # 如果指定了 goods_id，精确查询产品知识
+            # 如果指定了 goods_id，精确查询商品链接及其绑定的产品
             if goods_id is not None:
                 product = self.get_product_by_goods_id(db_shop_id, goods_id)
                 if product:
                     result["product_knowledge"] = [product]
+                    result["products"] = self.list_link_products(
+                        db_shop_id, goods_id, enabled_only=True
+                    )
             # 如果有关键词查询
             elif query and query.strip():
                 self._fts.ensure_index()
+                bound_ids = self.list_product_ids_for_shop(db_shop_id)
                 if self._fts.available:
-                    product_ids = self._fts.search(
+                    link_ids = self._fts.search(
                         db_shop_id, query, limit, "product"
                     )
                     cs_ids = self._fts.search(
                         db_shop_id, query, limit, "customer_service"
                     )
+                    info_ids = (
+                        self._fts.search_global(
+                            query, limit, "product_info", bound_ids
+                        )
+                        if bound_ids else []
+                    )
                     # 语义召回是可选的：没有向量索引、未启用 embedding 或
                     # 供应商失败时，search_vectors 返回空映射，保持 FTS 结果。
                     if self._indexer.is_enabled():
                         vector_ids = self._indexer.search_vectors(
-                            db_shop_id, query, max(limit * 3, 20)
+                            db_shop_id,
+                            query,
+                            max(limit * 3, 20),
+                            product_ids=bound_ids,
                         )
-                        product_ids = self._rrf(
-                            product_ids, vector_ids.get("product"), limit
+                        link_ids = self._rrf(
+                            link_ids, vector_ids.get("product"), limit
                         )
                         cs_ids = self._rrf(
                             cs_ids,
                             vector_ids.get("customer_service"),
                             limit,
                         )
-                    products = self._products_by_ids(
-                        session, product_ids or []
-                    )
+                        info_ids = self._rrf(
+                            info_ids,
+                            vector_ids.get("product_info"),
+                            limit,
+                        )
+                    links = self._products_by_ids(session, link_ids or [])
                     cs_list = self._customer_service_by_ids(
                         session, cs_ids or []
                     )
+                    infos = self._product_info_by_ids(
+                        session, info_ids or []
+                    )
                     # FTS/向量都没命中时保留旧 LIKE 结果，避免分词差异造成硬回退。
-                    result["product_knowledge"] = products or self._search_products_like(
+                    result["product_knowledge"] = links or self._search_products_like(
                         session, db_shop_id, query, limit
                     )
                     result["customer_service_knowledge"] = cs_list or self._search_customer_service_like(
                         session, db_shop_id, query, limit
+                    )
+                    result["products"] = infos or self._search_product_info_like(
+                        session, bound_ids, query, limit
                     )
                 else:
                     result["product_knowledge"] = self._search_products_like(
@@ -737,6 +1434,9 @@ class KnowledgeService:
                     )
                     result["customer_service_knowledge"] = self._search_customer_service_like(
                         session, db_shop_id, query, limit
+                    )
+                    result["products"] = self._search_product_info_like(
+                        session, bound_ids, query, limit
                     )
             else:
                 # 没有关键词，返回最新的产品知识和客服知识
@@ -781,7 +1481,7 @@ class KnowledgeService:
 
         products = result.get("product_knowledge", [])
         if products:
-            output_parts.append("【产品知识】")
+            output_parts.append("【商品链接知识】")
             for i, p in enumerate(products, 1):
                 info = []
                 info.append(
@@ -794,6 +1494,23 @@ class KnowledgeService:
                     # 截断避免太长
                     content = _clean_untrusted(p.extracted_content, 500)
                     info.append(f"  {content}")
+                output_parts.append("\n".join(info))
+                output_parts.append("")
+
+        product_info = result.get("products", [])
+        if product_info:
+            output_parts.append("【产品知识】")
+            for i, product in enumerate(product_info, 1):
+                info = []
+                info.append(f"{i}. {_clean_untrusted(product.name, 200)}")
+                if product.aliases:
+                    info.append(
+                        f"  别名: {_clean_untrusted(product.aliases, 200)}"
+                    )
+                if product.content:
+                    info.append(
+                        f"  {_clean_untrusted(product.content, 800)}"
+                    )
                 output_parts.append("\n".join(info))
                 output_parts.append("")
 

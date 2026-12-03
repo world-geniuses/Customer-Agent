@@ -156,27 +156,33 @@ class MessageBuilder:
         additional_context = """---
 📦 工具使用说明：
 
-1️⃣ get_product_knowledge（获取商品知识）
-- 用途：查商品成分、用法、价格、规格等
+1️⃣ get_product_knowledge（获取商品链接知识）
+- 用途：查某个商品链接的价格、规格、活动等
 - 参数：goods_id（商品ID）、shop_id（店铺ID）
-- 示例：用户问"这款面霜含什么成分"→调用此工具
+- 示例：用户问"这款面霜多少钱"→调用此工具
+- 返回会附带该链接已绑定的产品知识
 
-2️⃣ search_customer_service_knowledge（搜索客服知识）
+2️⃣ search_product_knowledge（搜索产品知识）
+- 用途：查产品本身的成分、功效、适用人群、使用方法
+- 参数：query（关键词）、shop_id（店铺ID）
+- 示例：用户问"有没有适合敏感肌的洗面奶"→调用此工具
+
+3️⃣ search_customer_service_knowledge（搜索客服知识）
 - 用途：查售后政策、物流、退换货等
 - 参数：query（关键词）、shop_id（店铺ID）
 - 示例：用户问"可以退货吗"→调用此工具
 
-3️⃣ send_goods_link（发送商品卡片）
+4️⃣ send_goods_link（发送商品卡片）
 - 用途：给用户推荐商品时发送卡片
 - 参数：recipient_uid、goods_id、shop_id、user_id
 - 示例：用户说"推荐一款洗面奶"→调用此工具
 
-4️⃣ transfer_conversation（转接人工）
+5️⃣ transfer_conversation（转接人工）
 - 用途：用户要求转人工或按指令执行
 - 参数：shop_id、user_id、recipient_uid
 - 示例：用户说"转人工"→调用此工具
 
-5️⃣ query_order_status（查询订单状态与物流）
+6️⃣ query_order_status（查询订单状态与物流）
 - 用途：查买家订单状态、物流进度、发货情况（拼多多/抖音双渠道）
 - 参数：channel_type、shop_id、user_id、recipient_uid、recipient_nick
   （均由系统按当前会话自动注入，无需你传）、order_sn（可选，订单号）
