@@ -642,6 +642,14 @@ class PigeonTransport:
 
         state = self.conv_state.setdefault(str(conv_id), {})
         talk_id = str(state.get("talk_id") or "")
+        if not talk_id or not state.get("security_receiver_id") or not state.get("shop_id"):
+            # 上下文缺失/过期时先补一次，避免拿旧短 ID 发送（只 ACK 不投递）
+            try:
+                self._refresh_conv_context(conv_id)
+                state = self.conv_state.setdefault(str(conv_id), {})
+                talk_id = str(state.get("talk_id") or "") or talk_id
+            except Exception:
+                pass
 
         async def send_control(command, pause=0.12):
             frame = self._rebuild_control_frame(
@@ -734,6 +742,20 @@ class PigeonTransport:
                 self.last_send_result = {
                     "ok": True, "reason": "text_echo_confirmed_retry",
                     "conv_id": str(conv_id), "short_id": str(short_id),
+                }
+                return True
+
+        # 5) 仍无回声：talk_id 可能是旧的子会话 ID，改用 10015 ACK 返回的
+        #    服务端当前会话短 ID 再试一次（真机：旧 ID 只 ACK 不投递）。
+        fallback_short = int(self._ack_conversation_short_id or 0)
+        if fallback_short and str(fallback_short) != str(short_id):
+            await asyncio.sleep(0.2)
+            error = await send_start_and_text(fallback_short)
+            if not error and await self._wait_text_echo(text, 5.0):
+                state["conversation_short_id"] = str(fallback_short)
+                self.last_send_result = {
+                    "ok": True, "reason": "text_echo_confirmed_ack_short_id",
+                    "conv_id": str(conv_id), "short_id": str(fallback_short),
                 }
                 return True
 
