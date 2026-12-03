@@ -3,7 +3,11 @@ import unittest
 
 from PyQt6.QtWidgets import QApplication
 
-from ui.setting_ui import LLMConfigCard, inspect_llm_draft
+from ui.setting_ui import (
+    EmbeddingConfigCard,
+    LLMConfigCard,
+    inspect_llm_draft,
+)
 from utils.llm_provider import capability_confirmation_for
 
 
@@ -78,6 +82,28 @@ class SettingPolicyTests(unittest.TestCase):
         )
         self.assertEqual(state["state"], "unsupported")
         self.assertIn("embedding", state["error"].safe_message)
+
+    def test_embedding_card_defaults_and_round_trip(self):
+        card = EmbeddingConfigCard()
+        defaults = card.getConfig()
+        self.assertEqual(defaults["provider"], "zhipu")
+        self.assertEqual(defaults["model_name"], "embedding-3")
+        self.assertEqual(defaults["dimensions"], 1024)
+        self.assertFalse(defaults["enabled"])
+
+        card.setConfig({
+            "provider": "zhipu",
+            "api_base": "https://open.bigmodel.cn/api/paas/v4",
+            "api_key": "test-key",
+            "model_name": "embedding-3",
+            "dimensions": 512,
+            "enabled": True,
+            "batch_size": 64,
+        })
+        saved = card.getConfig()
+        self.assertEqual(saved["api_key"], "test-key")
+        self.assertEqual(saved["dimensions"], 512)
+        self.assertTrue(saved["enabled"])
 
 
 if __name__ == "__main__":
