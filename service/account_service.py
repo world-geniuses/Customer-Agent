@@ -44,6 +44,32 @@ class AccountService:
     def delete_account(self, channel_name, shop_id, user_id) -> bool:
         return db_manager.delete_account(channel_name, shop_id, user_id)
 
+    # ---- 会话校验 ----
+    def verify_douyin_session(self, shop_id, user_id) -> bool:
+        """检查抖音账号已有的 pigeon 会话是否仍可用（不启动浏览器）。"""
+        from Channel.douyin.session_paths import existing_pigeon_session_path
+
+        session_path = existing_pigeon_session_path(shop_id, user_id)
+        if not session_path.exists():
+            return False
+        try:
+            from Channel.douyin.core.douyin_lifecycle import PIGEON_TEMPLATE_PATH
+            from tools.reverse_probe.douyin.pigeon_transport import (
+                PigeonSession,
+                PigeonTransport,
+            )
+
+            transport = PigeonTransport(
+                PigeonSession.from_json(str(session_path)), PIGEON_TEMPLATE_PATH
+            )
+            try:
+                ok = transport.connect(12) and transport.is_connected()
+            finally:
+                transport.close()
+            return bool(ok)
+        except Exception:
+            return False
+
     # ---- 登录 ----
     async def login(
         self,

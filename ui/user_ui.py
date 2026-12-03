@@ -380,6 +380,20 @@ class LoginThread(QThread):
             asyncio.set_event_loop(loop)
             
             channel = self.account_data.get("channel_name", "pinduoduo")
+
+            # 抖音：已有会话可用时直接返回，不再启动浏览器
+            if str(channel).lower() == "douyin":
+                shop_id = self.account_data.get("shop_id")
+                user_id = self.account_data.get("user_id")
+                if shop_id and user_id and account_service.verify_douyin_session(shop_id, user_id):
+                    self.login_finished.emit({
+                        "verify_only": True,
+                        "channel_name": channel,
+                        "shop_id": shop_id,
+                        "user_id": user_id,
+                        "username": self.account_data.get("username"),
+                    })
+                    return
             # 抖音：验证时复用「店铺+账号」作用域的 profile，否则会打开
             # 一个未登录的新浏览器，只能重新登录（密码往往为空）而失败。
             profile_scope = None
@@ -954,6 +968,18 @@ class UserManagerWidget(QFrame):
         
         try:
             if result:  # 登录成功，result是一个包含信息的字典
+                if result.get("verify_only"):
+                    account_service.update_account_status(
+                        account_data["channel_name"], account_data["shop_id"],
+                        account_data["user_id"], 1,
+                    )
+                    account_card.updateStatus(1)
+                    QMessageBox.information(
+                        self, "验证成功",
+                        f"账号 '{account_data['username']}' 会话有效，已标记在线。",
+                    )
+                    self.reloadAccounts()
+                    return
                 # 首先更新cookies（重要！）
                 cookies_updated = account_service.update_account_cookies(
                     channel_name=account_data["channel_name"],
