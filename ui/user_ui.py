@@ -1006,7 +1006,12 @@ class UserManagerWidget(QFrame):
         self.add_btn.setText("添加账号")
 
         if not result:
-            QMessageBox.warning(self, "添加失败", "登录验证失败，请检查账号和密码后重试。")
+            QMessageBox.warning(
+                self,
+                "添加失败",
+                "登录验证失败。请确认账号密码正确、验证码/滑块已在弹出的浏览器里完成；"
+                "如果浏览器没有弹出或立即关闭，请关闭该账号已打开的浏览器窗口后重试。",
+            )
             return
 
         try:

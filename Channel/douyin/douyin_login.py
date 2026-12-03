@@ -174,12 +174,13 @@ class DouyinLogin():
             return
         profile_dir = Path(user_data_dir)
         removed = []
-        for name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+        for name in ("SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile"):
             try:
                 (profile_dir / name).unlink(missing_ok=True)
                 removed.append(name)
             except Exception:
-                pass
+                # 删不掉说明有进程正持有这个 profile，调用方需要感知
+                self.logger.warning(f"profile 锁文件无法删除（可能被占用）: {name}")
         if removed:
             self.logger.debug(f"已清理 profile 锁文件 {removed}: {user_data_dir}")
 
@@ -254,10 +255,35 @@ class DouyinLogin():
             attempts.append(f"chromium(bundled): {type(e).__name__}: {e}")
             self.logger.warning(f"启动 Playwright Chromium 失败: {type(e).__name__}")
 
+        # 所有方案都失败：若 profile 仍被占用（lockfile 删不掉），
+        # 换一个全新目录再试一次，让用户至少能完成登录（登录态会重新建立）。
+        if (Path(user_data_dir) / "lockfile").exists():
+            fresh_dir = f"{user_data_dir}-fresh"
+            self.logger.warning(
+                f"浏览器 profile 疑似被占用（{user_data_dir}），改用全新目录重试: {fresh_dir}"
+            )
+            if exe_path:
+                handle = await self._launch_via_cdp(
+                    playwright, exe_path, fresh_dir, headless
+                )
+                if handle is not None:
+                    return handle
+            try:
+                return await playwright.chromium.launch_persistent_context(
+                    fresh_dir,
+                    executable_path=exe_path,
+                    headless=headless,
+                    args=self._LAUNCH_ARGS,
+                    timeout=30000,
+                )
+            except Exception as e:
+                attempts.append(f"fresh-profile: {type(e).__name__}: {e}")
+
         raise RuntimeError(
             "未找到可用的浏览器。尝试过的方案：\n  - " +
             "\n  - ".join(attempts) +
-            "\n请安装 Google Chrome 或 Microsoft Edge 后重试。"
+            "\n如果该账号的浏览器窗口还开着，请先关闭后重试；"
+            "或安装 Google Chrome / Microsoft Edge。"
         )
 
     async def _launch_via_cdp(self, playwright, exe_path, user_data_dir, headless):
