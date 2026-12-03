@@ -622,6 +622,7 @@ class AccountCard(CardWidget):
             status_badge = InfoBadge.info(f"● {self.status}", self)
         
         status_badge.setFont(QFont("Microsoft YaHei", 9, QFont.Weight.Bold))
+        status_badge.setObjectName("statusBadge")
         return status_badge
     
     def connectSignals(self):
@@ -644,13 +645,17 @@ class AccountCard(CardWidget):
         self.account_data["status"] = new_status
         self.status = self.getStatusText(new_status)
         
-        # 重新创建状态标签
-        old_badge = self.action_widget.layout().itemAt(0).widget()
-        if old_badge:
-            old_badge.deleteLater()
-            
+        # 重新创建状态标签：先移除所有旧状态标签（不能只删 itemAt(0)，
+        # 那里可能是平台标签，删错会留下两个状态徽章）
+        layout = self.action_widget.layout()
+        for index in reversed(range(layout.count())):
+            widget = layout.itemAt(index).widget()
+            if widget is not None and widget.objectName() == "statusBadge":
+                layout.takeAt(index)
+                widget.deleteLater()
+
         new_badge = self.createStatusBadge()
-        self.action_widget.layout().insertWidget(0, new_badge, 0, Qt.AlignmentFlag.AlignRight)
+        layout.insertWidget(0, new_badge, 0, Qt.AlignmentFlag.AlignRight)
 
 
 class UserManagerWidget(QFrame):
