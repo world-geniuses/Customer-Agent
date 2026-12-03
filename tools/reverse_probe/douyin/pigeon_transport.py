@@ -514,7 +514,14 @@ class PigeonTransport:
         if cookie_header:
             request.add_header("Cookie", cookie_header)
         try:
-            with urllib.request.urlopen(request, timeout=15) as response:
+            try:
+                response = urllib.request.urlopen(request, timeout=15)
+            except Exception:
+                opener = urllib.request.build_opener(
+                    urllib.request.ProxyHandler({})
+                )
+                response = opener.open(request, timeout=15)
+            with response:
                 raw = response.read()
                 text = raw.decode("utf-8", "ignore")
                 try:

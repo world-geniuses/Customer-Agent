@@ -108,6 +108,17 @@ class PigeonHttp:
                 self.last_status = getattr(resp, "status", None)
                 return resp.read()
         except Exception as exc:
+            # 系统代理（Clash 等）对抖店域名经常 SSL 握手超时，直连反而稳定：
+            # 代理失败时用不带代理的 opener 再试一次。
+            try:
+                opener = urllib.request.build_opener(
+                    urllib.request.ProxyHandler({})
+                )
+                with opener.open(req, timeout=timeout) as resp:
+                    self.last_status = getattr(resp, "status", None)
+                    return resp.read()
+            except Exception:
+                pass
             self.last_status = getattr(exc, "code", None)
             self.last_error = f"{type(exc).__name__}: {exc}"
             return None
