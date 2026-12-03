@@ -43,6 +43,10 @@ APP_ICON = PROJECT_ROOT / "icon" / ("icon.icns" if IS_MAC else "icon.ico")
 from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules
 _pw_datas, _pw_binaries, _pw_hidden = collect_all("playwright")
 
+# sqlite-vec ships a platform native extension (vec0.dll/dylib/so); collect it
+# as data so the package can locate it next to __init__.py when frozen.
+_vec_datas, _vec_binaries, _vec_hidden = collect_all("sqlite_vec")
+
 # litellm 在 import 阶段就会读取自身的数据文件：
 # get_model_cost_map() 会无条件读 litellm/model_prices_and_context_window_backup.json，
 # 即使远端取数成功也要读本地那份（它被当作实参先求值，用于完整性校验）。
@@ -84,12 +88,12 @@ _pw_binaries = list(_pw_binaries) + _pw_node
 a = Analysis(
     [str(PROJECT_ROOT / "app.py")],
     pathex=[str(PROJECT_ROOT)],
-    binaries=_pw_binaries,
+    binaries=_pw_binaries + _vec_binaries,
     datas=[
         # 图标文件
         (str(PROJECT_ROOT / "icon" / "icon.ico"), "icon"),
         (str(PROJECT_ROOT / "icon" / "Customer-Agent-qr.png"), "icon"),
-    ] + _pw_datas + _llm_datas,
+    ] + _pw_datas + _llm_datas + _vec_datas,
     hiddenimports=[
         # === PyQt6 & Fluent Widgets ===
         "PyQt6",
@@ -238,7 +242,7 @@ a = Analysis(
         # === httpx (for openai) ===
         "httpx",
         "httpcore",
-    ] + _pw_hidden + _llm_hidden,
+    ] + _pw_hidden + _llm_hidden + _vec_hidden,
     hookspath=[],
     hooksconfig={},
     keys=block_cipher,

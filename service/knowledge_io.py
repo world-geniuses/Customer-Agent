@@ -17,11 +17,15 @@ COLUMN_TITLE = "标题"
 COLUMN_CONTENT = "内容"
 COLUMN_TAGS = "标签"
 COLUMN_ENABLED = "启用"
+COLUMN_ALIASES = "相似问法"
+COLUMN_PRIORITY = "优先级"
 STANDARD_HEADERS: Tuple[str, ...] = (
     COLUMN_TITLE,
     COLUMN_CONTENT,
     COLUMN_TAGS,
     COLUMN_ENABLED,
+    COLUMN_ALIASES,
+    COLUMN_PRIORITY,
 )
 
 # 表头别名 -> 内部字段。键统一小写去空格后比较。
@@ -45,6 +49,12 @@ _HEADER_ALIASES: Dict[str, str] = {
     "状态": "enabled",
     "是否启用": "enabled",
     "enabled": "enabled",
+    "相似问法": "aliases",
+    "同义词": "aliases",
+    "别名": "aliases",
+    "aliases": "aliases",
+    "优先级": "priority",
+    "priority": "priority",
     "一级分类": "category1",
     "二级分类": "category2",
 }
@@ -189,9 +199,28 @@ def parse_rows(columns: Sequence[Any], records: Iterable[Sequence[Any]]) -> Pars
             result.skipped.append((row_number, f"启用列无法识别：{raw}"))
             continue
 
-        result.rows.append(
-            {"title": title, "content": content, "tags": tags or None, "enabled": enabled}
-        )
+        aliases = _cell(values, mapping.get("aliases")) or None
+        priority_raw = _cell(values, mapping.get("priority"))
+        priority = 0
+        if priority_raw:
+            try:
+                priority = int(float(priority_raw))
+            except ValueError:
+                result.skipped.append(
+                    (row_number, f"优先级不是整数：{priority_raw}")
+                )
+                continue
+        row = {
+            "title": title,
+            "content": content,
+            "tags": tags or None,
+            "enabled": enabled,
+        }
+        if aliases:
+            row["aliases"] = aliases
+        if priority:
+            row["priority"] = priority
+        result.rows.append(row)
 
     return result
 
@@ -234,7 +263,7 @@ def export_workbook(filepath: str, items: Iterable[Any]) -> int:
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = "客服知识"
-    _style_header(sheet, STANDARD_HEADERS, (28, 70, 22, 10))
+    _style_header(sheet, STANDARD_HEADERS, (28, 70, 22, 10, 34, 10))
 
     count = 0
     for offset, item in enumerate(items):
@@ -245,15 +274,17 @@ def export_workbook(filepath: str, items: Iterable[Any]) -> int:
         content_cell.alignment = Alignment(vertical="top", wrap_text=True)
         _write_text(sheet, row, 3, str(tags))
         _write_text(sheet, row, 4, "是" if getattr(item, "enabled", True) else "否")
+        _write_text(sheet, row, 5, str(getattr(item, "aliases", None) or ""))
+        _write_text(sheet, row, 6, str(getattr(item, "priority", 0) or 0))
         count += 1
 
     workbook.save(filepath)
     return count
 
 
-_TEMPLATE_SAMPLES: Tuple[Tuple[str, str, str, str], ...] = (
-    ("发货时间", "亲，我们是当天 16:00 前的订单当天发出，之后的顺延到次日。", "物流,发货", "是"),
-    ("七天无理由", "支持七天无理由退换，商品需不影响二次销售，运费由买家承担。", "售后", "是"),
+_TEMPLATE_SAMPLES: Tuple[Tuple[str, ...], ...] = (
+    ("发货时间", "亲，我们是当天 16:00 前的订单当天发出，之后的顺延到次日。", "物流,发货", "是", "什么时候发货；几天能到", "10"),
+    ("七天无理由", "支持七天无理由退换，商品需不影响二次销售，运费由买家承担。", "售后", "是", "可以退货吗；七天无理由", "5"),
 )
 
 _TEMPLATE_NOTES: Tuple[Tuple[str, str], ...] = (
@@ -261,6 +292,8 @@ _TEMPLATE_NOTES: Tuple[Tuple[str, str], ...] = (
     (COLUMN_CONTENT, "必填。客服实际要用的完整话术内容。"),
     (COLUMN_TAGS, "选填。多个标签用逗号分隔，例如「物流,发货」。"),
     (COLUMN_ENABLED, "选填。填「是」或「否」，留空默认启用。"),
+    (COLUMN_ALIASES, "选填。买家可能的其他问法，用分号或换行分隔。"),
+    (COLUMN_PRIORITY, "选填。排序优先级，整数，默认 0；越大越靠前。"),
 )
 
 
@@ -272,7 +305,7 @@ def write_template(filepath: str) -> None:
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = "客服知识"
-    _style_header(sheet, STANDARD_HEADERS, (28, 70, 22, 10))
+    _style_header(sheet, STANDARD_HEADERS, (28, 70, 22, 10, 34, 10))
 
     for offset, sample in enumerate(_TEMPLATE_SAMPLES):
         for column, value in enumerate(sample, start=1):
@@ -309,8 +342,10 @@ def write_template(filepath: str) -> None:
 
 
 __all__ = [
+    "COLUMN_ALIASES",
     "COLUMN_CONTENT",
     "COLUMN_ENABLED",
+    "COLUMN_PRIORITY",
     "COLUMN_TAGS",
     "COLUMN_TITLE",
     "STANDARD_HEADERS",

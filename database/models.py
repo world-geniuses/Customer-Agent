@@ -7,6 +7,7 @@ from sqlalchemy import (
     Column,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -117,6 +118,10 @@ class CustomerServiceKnowledge(Base):
     title = Column(String(255), nullable=False)
     content = Column(Text, nullable=False)
     tags = Column(String(255), nullable=True)
+    aliases = Column(Text, nullable=True)
+    priority = Column(Integer, default=0, nullable=False)
+    source = Column(String(32), default="manual", nullable=False)
+    content_hash = Column(String(64), nullable=True)
     enabled = Column(Boolean, default=True, nullable=False)
     created_at = Column(DateTime, default=datetime.now)
     updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
@@ -124,6 +129,48 @@ class CustomerServiceKnowledge(Base):
 
     def __repr__(self):
         return f"<CustomerServiceKnowledge(title='{self.title}', enabled={self.enabled})>"
+
+
+class KnowledgeChunk(Base):
+    """Chunked knowledge text and its index state.
+
+    The source tables stay authoritative; chunks are derived data used for
+    semantic retrieval.  ``status`` is pending / indexing / indexed / failed.
+    """
+
+    __tablename__ = "knowledge_chunks"
+    __table_args__ = (
+        UniqueConstraint(
+            "knowledge_type", "knowledge_id", "chunk_index",
+            name="uix_knowledge_chunk_source_index",
+        ),
+        Index(
+            "ix_knowledge_chunks_shop_type_status",
+            "shop_id", "knowledge_type", "status",
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    knowledge_type = Column(String(32), nullable=False)
+    knowledge_id = Column(Integer, nullable=False)
+    shop_id = Column(Integer, ForeignKey("shops.id", ondelete="CASCADE"), nullable=False)
+    chunk_index = Column(Integer, default=0, nullable=False)
+    title = Column(String(255), nullable=True)
+    content = Column(Text, nullable=False)
+    tags = Column(String(255), nullable=True)
+    enabled = Column(Boolean, default=True, nullable=False)
+    content_hash = Column(String(64), nullable=True)
+    embedding_model = Column(String(128), nullable=True)
+    embedding_dim = Column(Integer, nullable=True)
+    status = Column(String(32), default="pending", nullable=False)
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+    def __repr__(self):
+        return (
+            f"<KnowledgeChunk(type='{self.knowledge_type}', "
+            f"source_id={self.knowledge_id}, index={self.chunk_index})>"
+        )
 
 
 class HandoffMarker(Base):
