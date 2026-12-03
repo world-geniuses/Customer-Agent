@@ -4,7 +4,13 @@ from PyQt6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel
 from PyQt6.QtGui import QFont, QIcon, QPixmap
 from qfluentwidgets import FluentWindow,qrouter, NavigationItemPosition
 from qfluentwidgets import FluentIcon as FIF
-from qfluentwidgets import SubtitleLabel, TeachingTip, TeachingTipTailPosition
+from qfluentwidgets import (
+    BodyLabel,
+    ImageLabel,
+    MessageBoxBase,
+    SubtitleLabel,
+    TitleLabel,
+)
 from qfluentwidgets import Action
 from utils.logger_loguru import get_logger
 from utils.runtime_path import get_resource_path
@@ -24,6 +30,44 @@ class Widget(QFrame):
         self.hBoxLayout.addWidget(self.label, 1, Qt.AlignmentFlag.AlignCenter)
         # 必须给子界面设置全局唯一的对象名
         self.setObjectName(text.replace(' ', '-'))
+
+class AboutDialog(MessageBoxBase):
+    """“关于我们”弹窗：展示较大的二维码和简短说明。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("关于我们")
+
+        self.titleLabel = TitleLabel("关于我们", self)
+        self.subtitleLabel = BodyLabel("Agent-Customer 电商 AI 客服", self)
+        self.subtitleLabel.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self.qrLabel = ImageLabel(self)
+        self.qrLabel.setImage(str(get_resource_path("icon/Customer-Agent-qr.png")))
+        self.qrLabel.setFixedSize(360, 360)
+        self.qrLabel.setScaledContents(True)
+
+        self.captionLabel = BodyLabel("扫码加入 QQ 群，获取使用帮助与版本更新", self)
+        self.captionLabel.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self.viewLayout.addWidget(
+            self.titleLabel, 0, Qt.AlignmentFlag.AlignHCenter
+        )
+        self.viewLayout.addWidget(
+            self.subtitleLabel, 0, Qt.AlignmentFlag.AlignHCenter
+        )
+        self.viewLayout.addSpacing(4)
+        self.viewLayout.addWidget(
+            self.qrLabel, 0, Qt.AlignmentFlag.AlignHCenter
+        )
+        self.viewLayout.addWidget(
+            self.captionLabel, 0, Qt.AlignmentFlag.AlignHCenter
+        )
+
+        self.yesButton.setText("关闭")
+        self.cancelButton.hide()
+        self.widget.setFixedSize(480, 640)
+
 
 class MainWindow(FluentWindow):
     def __init__(self):
@@ -103,12 +147,12 @@ class MainWindow(FluentWindow):
         self.addSubInterface(self.keyword_manager_view, FIF.EDIT, '关键词管理')
         self.addSubInterface(self.user_manager_view, FIF.PEOPLE, '账号管理')
         self.addSubInterface(self.knowledge_view, FIF.DOCUMENT, '知识库')
-        # 添加二维码按钮
+        # 添加“关于我们”按钮
         self.navigationInterface.addItem(
             routeKey='contact_us',
             icon=FIF.QRCODE,
-            text='联系我们',
-            onClick=self.showQRCode,
+            text='关于我们',
+            onClick=self.showAbout,
             selectable=False,
             position=NavigationItemPosition.BOTTOM
         )
@@ -129,26 +173,12 @@ class MainWindow(FluentWindow):
         self.showMaximized()
 
 
-    def showQRCode(self):
-        """显示二维码TeachingTip"""
+    def showAbout(self):
+        """显示“关于我们”弹窗"""
         try:
-            tip = TeachingTip.create(
-                target=self.navigationInterface,
-                image=str(get_resource_path("icon/Customer-Agent-qr.png")),
-                icon=FIF.PEOPLE,
-                title="联系我们",
-                content="扫码关注获取更多信息和支持",
-                isClosable=True,
-                duration=-1,
-                tailPosition=TeachingTipTailPosition.LEFT,
-                parent=self
-            )
-            
-            # 显示TeachingTip
-            tip.show()
-            
+            AboutDialog(self).exec()
         except Exception as e:
-            self.logger.error(f"显示二维码失败: {e}")
+            self.logger.error(f"显示关于我们失败: {e}")
 
     def closeEvent(self, a0):
         """ 重写窗口关闭事件，确保后台线程安全退出 """
