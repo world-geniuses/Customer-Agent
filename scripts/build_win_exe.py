@@ -77,28 +77,29 @@ def ensure_iscc():
         raise RuntimeError("Inno Setup 安装后仍未找到 ISCC.exe，请设置环境变量 ISCC")
     return iscc
 
+def read_code_version() -> str:
+    """Read utils/version.py without importing the whole utils package."""
+    version_file = Path(__file__).resolve().parents[1] / "utils" / "version.py"
+    namespace: dict = {}
+    try:
+        exec(version_file.read_text(encoding="utf-8"), namespace)
+        return str(namespace.get("__version__") or "").strip()
+    except (OSError, SyntaxError):
+        return ""
+
+
 def get_version():
     """确定安装包版本号。
 
     优先级：
-      1. 环境变量 APP_VERSION（CI 显式指定）
-      2. git describe --tags（取最近 tag，去掉前导 v）
+      1. 环境变量 APP_VERSION（CI 显式覆盖）
+      2. utils/version.py（代码中的唯一版本来源）
       3. 兜底 "0.0.0-dev"
     """
     env = os.environ.get("APP_VERSION", "").strip().lstrip("v")
     if env:
         return env
-    try:
-        out = subprocess.check_output(
-            ["git", "describe", "--tags", "--abbrev=0"],
-            stderr=subprocess.DEVNULL,
-        )
-        ver = out.decode("utf-8", "replace").strip().lstrip("v")
-        if ver:
-            return ver
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        pass
-    return "0.0.0-dev"
+    return read_code_version() or "0.0.0-dev"
 
 def build_installer():
     """调用 Inno Setup 把 dist/AgentCustomer 编译成单个 setup.exe。

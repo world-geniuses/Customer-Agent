@@ -55,21 +55,22 @@ def check_platform() -> None:
         )
 
 
+def read_code_version() -> str:
+    """Read utils/version.py without importing the whole utils package."""
+    version_file = Path(__file__).resolve().parents[1] / "utils" / "version.py"
+    namespace: dict = {}
+    try:
+        exec(version_file.read_text(encoding="utf-8"), namespace)
+        return str(namespace.get("__version__") or "").strip()
+    except (OSError, SyntaxError):
+        return ""
+
+
 def get_version() -> str:
     env = os.environ.get("APP_VERSION", "").strip().lstrip("v")
     if env:
         return env
-    try:
-        out = subprocess.check_output(
-            ["git", "describe", "--tags", "--abbrev=0"],
-            stderr=subprocess.DEVNULL,
-        )
-        version = out.decode("utf-8", "replace").strip().lstrip("v")
-        if version:
-            return version
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        pass
-    return ""
+    return read_code_version() or "0.0.0-dev"
 
 
 def build_app(clean: bool) -> Path:

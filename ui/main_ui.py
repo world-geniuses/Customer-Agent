@@ -14,6 +14,7 @@ from qfluentwidgets import (
 from qfluentwidgets import Action
 from utils.logger_loguru import get_logger
 from utils.runtime_path import get_resource_path
+from utils.version import __version__
 import time
 
 class Widget(QFrame):
@@ -39,7 +40,9 @@ class AboutDialog(MessageBoxBase):
         self.setWindowTitle("关于我们")
 
         self.titleLabel = TitleLabel("关于我们", self)
-        self.subtitleLabel = BodyLabel("Agent-Customer 电商 AI 客服", self)
+        self.subtitleLabel = BodyLabel(
+            f"Agent-Customer 电商 AI 客服 · v{__version__}", self
+        )
         self.subtitleLabel.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         self.qrLabel = ImageLabel(self)
