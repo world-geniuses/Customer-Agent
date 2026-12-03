@@ -51,11 +51,14 @@ class AccountService:
         password: str,
         headless: bool = False,
         channel_name: str = "pinduoduo",
+        profile_scope: str = None,
     ):
         """使用账号密码登录指定渠道，返回账号信息 dict 或 False。"""
         if str(channel_name).strip().lower() == "douyin":
             from Channel.douyin.douyin_login import login_douyin
-            return await login_douyin(name, password, headless=headless)
+            return await login_douyin(
+                name, password, headless=headless, profile_scope=profile_scope
+            )
 
         from Channel.pinduoduo.pdd_login import login_pdd
         return await login_pdd(name, password, headless=headless)

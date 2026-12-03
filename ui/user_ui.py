@@ -379,12 +379,23 @@ class LoginThread(QThread):
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
             
+            channel = self.account_data.get("channel_name", "pinduoduo")
+            # 抖音：验证时复用「店铺+账号」作用域的 profile，否则会打开
+            # 一个未登录的新浏览器，只能重新登录（密码往往为空）而失败。
+            profile_scope = None
+            if str(channel).lower() == "douyin":
+                shop_id = self.account_data.get("shop_id")
+                user_id = self.account_data.get("user_id")
+                if shop_id and user_id:
+                    profile_scope = f"douyin:{shop_id}:{user_id}"
+
             # 执行登录
             result = loop.run_until_complete(
                 account_service.login(
                     name=self.account_data["username"],
                     password=self.account_data["password"],
-                    channel_name=self.account_data.get("channel_name", "pinduoduo"),
+                    channel_name=channel,
+                    profile_scope=profile_scope,
                 )
             )
             
