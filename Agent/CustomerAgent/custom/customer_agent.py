@@ -340,7 +340,19 @@ class CustomerAgent(Bot):
                 messages.append({"role": "assistant", "content": content})
                 return content
 
-            # 3. 保存 assistant 消息（包含 tool_calls）
+            # 3. 检查循环上限：本轮的 tool_calls 不再执行，也不落库
+            if loop_count >= self._config.max_loops - 1:
+                logger.warning(f"工具调用达到上限 {self._config.max_loops}，强制结束循环")
+                messages.append({
+                    "role": "user",
+                    "content": "[已达到最大工具调用次数，请基于已有信息给出最终回复。]",
+                })
+                try:
+                    final_response = await self._chat_with_vision_fallback(messages)
+                    return final_response.content or (response.content or "")
+                except Exception:
+                    return response.content or ""
+
             assistant_msg = {
                 "role": "assistant",
                 "content": response.content or "",
@@ -357,46 +369,40 @@ class CustomerAgent(Bot):
                 ],
             }
             messages.append(assistant_msg)
-            if session_id and self._session_manager:
-                await asyncio.to_thread(
-                    self._session_manager.add_message,
-                    session_id=session_id,
-                    role="assistant",
-                    content=json.dumps(
-                        {"content": assistant_msg["content"], "tool_calls": assistant_msg["tool_calls"]},
-                        ensure_ascii=False,
-                    ),
-                )
 
-            # 4. 检查循环上限
-            if loop_count >= self._config.max_loops - 1:
-                logger.warning(f"工具调用达到上限 {self._config.max_loops}，强制结束循环")
-                messages.append({
-                    "role": "user",
-                    "content": "[已达到最大工具调用次数，请基于已有信息给出最终回复。]",
-                })
-                try:
-                    final_response = await self._chat_with_vision_fallback(messages)
-                    return final_response.content or assistant_msg["content"]
-                except Exception:
-                    return assistant_msg["content"]
-
-            # 5. 并行执行所有工具调用
+            # 4. 并行执行所有工具调用
             tool_results = await self._tool_executor.execute_parallel(
                 response.tool_calls, dependencies
             )
 
-            # 6. 将结果追加到消息列表
+            # 5. 将结果追加到消息列表
             for result in tool_results:
                 messages.append(result.to_dict())
-                if session_id and self._session_manager:
-                    await asyncio.to_thread(
-                        self._session_manager.add_message,
-                        session_id=session_id,
-                        role="tool",
-                        content=result.content,
-                        tool_call_id=result.tool_call_id,
-                    )
+
+            # 6. assistant tool_calls 与 tool 结果成组落库：两次提交之间若被
+            # CONTEXT_ONLY 写入插队，历史回放会因 tool_calls 未紧跟结果被 400
+            if session_id and self._session_manager:
+                await asyncio.to_thread(
+                    self._session_manager.add_messages,
+                    session_id,
+                    [
+                        {
+                            "role": "assistant",
+                            "content": json.dumps(
+                                {"content": assistant_msg["content"], "tool_calls": assistant_msg["tool_calls"]},
+                                ensure_ascii=False,
+                            ),
+                        },
+                        *(
+                            {
+                                "role": "tool",
+                                "content": result.content,
+                                "tool_call_id": result.tool_call_id,
+                            }
+                            for result in tool_results
+                        ),
+                    ],
+                )
 
             loop_count += 1
 

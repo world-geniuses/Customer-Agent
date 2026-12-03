@@ -445,7 +445,9 @@ async def async_completion(
         logger.error(
             "LLM request failed; "
             f"category={category.value} error_type={type(exc).__name__} "
-            f"provider={profile.provider.value} model={profile.model_name[:80]}"
+            f"provider={profile.provider.value} model={profile.model_name[:80]} "
+            f"status={getattr(exc, 'status_code', '')} "
+            f"code={getattr(exc, 'code', '')} param={getattr(exc, 'param', '')}"
         )
         raise LLMTransportError(
             category,

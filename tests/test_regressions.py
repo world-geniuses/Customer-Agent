@@ -541,5 +541,115 @@ class StopAccountTaskCleanupTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(other.cancelled() or other.done())
 
 
+class ToolCallHistoryRegressionTests(unittest.TestCase):
+    """历史里的 tool_calls 必须紧跟其 tool 结果，否则供应商返回 400。"""
+
+    @staticmethod
+    def _assistant(call_ids):
+        return {
+            "role": "assistant",
+            "content": json.dumps(
+                {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "type": "function",
+                            "id": call_id,
+                            "function": {"name": "send_goods_link", "arguments": "{}"},
+                        }
+                        for call_id in call_ids
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+        }
+
+    @staticmethod
+    def _tool(call_id):
+        return {"role": "tool", "tool_call_id": call_id, "content": "商品卡片发送成功"}
+
+    def test_interleaved_context_message_is_moved_after_tool_results(self):
+        from Agent.CustomerAgent.custom.message_builder import repair_tool_call_history
+
+        history = [
+            {"role": "user", "content": "要猫碗"},
+            self._assistant(["call_a", "call_b"]),
+            {"role": "assistant", "content": "商品：陶瓷猫碗"},
+            self._tool("call_a"),
+            self._tool("call_b"),
+        ]
+        repaired = repair_tool_call_history(history)
+
+        roles = [msg["role"] for msg in repaired]
+        self.assertEqual(roles, ["user", "assistant", "tool", "tool", "assistant"])
+        self.assertEqual(
+            [msg.get("tool_call_id") for msg in repaired if msg["role"] == "tool"],
+            ["call_a", "call_b"],
+        )
+        self.assertEqual(repaired[-1]["content"], "商品：陶瓷猫碗")
+
+    def test_missing_tool_result_downgrades_group_instead_of_leaking(self):
+        from Agent.CustomerAgent.custom.message_builder import repair_tool_call_history
+
+        history = [
+            {"role": "user", "content": "要猫碗"},
+            self._assistant(["call_a", "call_b"]),
+            self._tool("call_a"),
+        ]
+        repaired = repair_tool_call_history(history)
+
+        self.assertEqual([msg["role"] for msg in repaired], ["user", "assistant"])
+        self.assertNotIn("tool_calls", repaired[-1])
+
+    def test_orphan_tool_message_is_dropped(self):
+        from Agent.CustomerAgent.custom.message_builder import repair_tool_call_history
+
+        history = [
+            {"role": "user", "content": "你好"},
+            self._tool("call_orphan"),
+            {"role": "assistant", "content": "您好"},
+        ]
+        repaired = repair_tool_call_history(history)
+
+        self.assertEqual([msg["role"] for msg in repaired], ["user", "assistant"])
+
+    def test_build_messages_emits_protocol_valid_tool_sequence(self):
+        from Agent.CustomerAgent.custom.message_builder import MessageBuilder
+
+        history = [
+            {"role": "user", "content": "要猫碗"},
+            self._assistant(["call_a"]),
+            {"role": "assistant", "content": "商品：陶瓷猫碗"},
+            self._tool("call_a"),
+        ]
+        messages = MessageBuilder().build_messages("咨询商品规格", history, {})
+
+        for index, msg in enumerate(messages):
+            if msg["role"] == "assistant" and msg.get("tool_calls"):
+                expected = {call["id"] for call in msg["tool_calls"]}
+                following = []
+                for nxt in messages[index + 1:]:
+                    if nxt["role"] != "tool":
+                        break
+                    following.append(nxt["tool_call_id"])
+                self.assertEqual(set(following), expected)
+
+    def test_add_messages_persists_tool_group_in_one_commit(self):
+        from Agent.CustomerAgent.custom.session_manager import SessionManager
+
+        with TemporaryDirectory() as directory:
+            manager = SessionManager(str(Path(directory) / "session.db"))
+            try:
+                self.assertTrue(manager.add_messages("s1", [
+                    {"role": "assistant", "content": self._assistant([])["content"]},
+                    {"role": "tool", "content": "ok", "tool_call_id": "call_a"},
+                ]))
+                history = manager.get_history("s1")
+                self.assertEqual([msg["role"] for msg in history], ["assistant", "tool"])
+                self.assertEqual(history[1]["tool_call_id"], "call_a")
+            finally:
+                manager.dispose()
+
+
 if __name__ == "__main__":
     unittest.main()

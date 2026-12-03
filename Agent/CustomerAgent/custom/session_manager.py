@@ -239,6 +239,49 @@ class SessionManager:
         finally:
             session.close()
 
+    def add_messages(
+        self,
+        session_id: str,
+        messages: List[Dict[str, Any]],
+    ) -> bool:
+        """在一个事务里追加多条消息。
+
+        工具调用 assistant 消息必须和它的 tool 结果成组落库：分成两次提交时，
+        并发的 CONTEXT_ONLY 写入可能插在中间，历史回放就会被供应商拒绝。
+        """
+        valid = []
+        for item in messages:
+            role = item.get("role")
+            if role not in {"user", "assistant", "tool", "summary"}:
+                logger.warning(
+                    f"unknown session role rejected: role_type={type(role).__name__}"
+                )
+                return False
+            valid.append(item)
+        if not valid:
+            return True
+        session = self._session()
+        try:
+            now = datetime.now()
+            session.add_all([
+                AgentMessage(
+                    session_id=session_id,
+                    role=item["role"],
+                    content=item.get("content"),
+                    tool_call_id=item.get("tool_call_id"),
+                    timestamp=now,
+                )
+                for item in valid
+            ])
+            session.commit()
+            return True
+        except SQLAlchemyError as e:
+            session.rollback()
+            logger.error(f"批量添加消息失败: error_type={type(e).__name__}")
+            return False
+        finally:
+            session.close()
+
     def dispose(self) -> None:
         """Release the SQLAlchemy engine and its connection pool."""
         engine = getattr(self, "engine", None)

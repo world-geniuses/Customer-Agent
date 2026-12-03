@@ -24,6 +24,92 @@ from Agent.CustomerAgent.custom.multimodal import (
 logger = get_logger("MessageBuilder")
 
 
+def repair_tool_call_history(history: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """修复历史里被穿插的 tool_calls 消息组，保证协议合法。
+
+    OpenAI 兼容协议（含 DeepSeek）要求：带 ``tool_calls`` 的 assistant 消息
+    之后必须紧跟着回应每个 ``tool_call_id`` 的 tool 消息。Agent 循环执行工具
+    期间，CONTEXT_ONLY 消息（客服刚发的商品卡等）可能被并发写入历史，落在
+    assistant 与 tool 结果之间，导致下一次请求被供应商以 400 拒绝，且该会话
+    之后每一轮都会失败。
+
+    这里把同一组的 tool 结果拉到 assistant 之后，其余消息顺延；缺结果的
+    tool_calls 降级为普通文本，孤立的 tool 消息丢弃。
+    """
+    groups: Dict[int, List[str]] = {}
+    for index, msg in enumerate(history):
+        if msg.get("role") != "assistant":
+            continue
+        try:
+            payload = json.loads(msg.get("content") or "")
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        ids = [str(c.get("id")) for c in payload.get("tool_calls") or [] if c.get("id")]
+        if ids:
+            groups[index] = ids
+
+    if not groups:
+        orphans = [msg for msg in history if msg.get("role") == "tool"]
+        if not orphans:
+            return history
+        logger.warning(f"孤立的 tool 消息已丢弃: count={len(orphans)}")
+        return [msg for msg in history if msg.get("role") != "tool"]
+
+    repaired: List[Dict[str, Any]] = []
+    pending: Optional[Dict[str, Any]] = None
+
+    def close_pending() -> None:
+        nonlocal pending
+        if pending is None:
+            return
+        replies = pending["replies"]
+        missing = [tid for tid in pending["ids"] if tid not in replies]
+        if missing:
+            logger.warning(
+                f"tool_calls 缺少工具结果，已降级为文本: missing={len(missing)}"
+            )
+            assistant = pending["assistant"]
+            try:
+                payload = json.loads(assistant.get("content") or "")
+            except (TypeError, ValueError):
+                payload = {}
+            repaired.append(
+                {
+                    "role": "assistant",
+                    "content": (payload.get("content") if isinstance(payload, dict) else "") or "",
+                }
+            )
+        else:
+            repaired.append(pending["assistant"])
+            repaired.extend(replies[tid] for tid in pending["ids"])
+        # 组内被穿插的消息顺延到结果之后，内容不丢
+        repaired.extend(pending["interleaved"])
+        pending = None
+
+    for index, msg in enumerate(history):
+        if msg.get("role") == "tool":
+            tid = str(msg.get("tool_call_id") or "")
+            if pending is not None and tid in pending["ids"]:
+                pending["replies"].setdefault(tid, msg)
+            else:
+                # 孤立的 tool 消息没有对应的 tool_calls，必须丢弃
+                logger.warning("孤立的 tool 消息已丢弃")
+            continue
+        if index in groups:
+            close_pending()
+            pending = {"assistant": msg, "ids": groups[index], "replies": {}, "interleaved": []}
+            continue
+        if pending is not None:
+            pending["interleaved"].append(msg)
+            continue
+        repaired.append(msg)
+
+    close_pending()
+    return repaired
+
+
 class MessageBuilder:
     """消息构建器"""
 
@@ -196,6 +282,9 @@ class MessageBuilder:
         """
         messages = []
         catalog_payload = None
+
+        # 并发写入可能把 tool_calls 消息组拆开，回放前先修复，否则供应商会 400
+        history = repair_tool_call_history(history)
 
         # 历史图片按「最近若干条」还原，避免每轮都重复携带旧图片
         history_images = history_image_plan(history)
