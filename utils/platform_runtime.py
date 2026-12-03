@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import os
 import signal
+import stat
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, Iterable, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 
 def is_windows() -> bool:
@@ -109,10 +110,14 @@ def _macos_browser_paths() -> Dict[str, list[Path]]:
 
 
 def _linux_browser_paths() -> Dict[str, list[Path]]:
+    home = Path.home()
     return {
         "chrome": [
             Path("/usr/bin/google-chrome"),
             Path("/usr/bin/google-chrome-stable"),
+            # 用户级安装（非 root 解包 Chrome deb）的常见位置
+            home / ".local/bin/google-chrome",
+            home / ".local/opt/google-chrome/opt/google/chrome/google-chrome",
             Path("/usr/bin/chromium"),
             Path("/usr/bin/chromium-browser"),
         ],
@@ -142,6 +147,25 @@ def find_local_browser(
             if path.is_file():
                 return str(path), channel
     return None, None
+
+
+def sandbox_args(executable: Optional[str]) -> List[str]:
+    """Extra flags needed when a browser cannot use its setuid sandbox.
+
+    Ubuntu 23.10+ 用 AppArmor 限制了非特权 user namespace，Chrome 只能依赖
+    root 拥有的 setuid chrome-sandbox helper。用户级安装拿不到这个 helper，
+    因此必须显式 --no-sandbox 才能启动。
+    """
+    if not sys.platform.startswith("linux") or not executable:
+        return []
+    helper = Path(executable).resolve().parent / "chrome-sandbox"
+    try:
+        info = helper.stat()
+    except OSError:
+        return ["--no-sandbox"]
+    if info.st_uid == 0 and info.st_mode & stat.S_ISUID:
+        return []
+    return ["--no-sandbox"]
 
 
 def new_session_kwargs() -> Dict[str, object]:
@@ -206,4 +230,5 @@ __all__ = [
     "local_browser_candidates",
     "new_session_kwargs",
     "playwright_browsers_dir",
+    "sandbox_args",
 ]
