@@ -300,6 +300,16 @@ class MessageHandlerMixin:
                     )
                 return
             content = str(event.get("text") or "").strip()
+            # 商品卡消息没有正文（或只有 "[商品]" 占位），直接丢弃会导致
+            # 买家发卡后 AI 完全不回复。这里合成一句可处理的描述。
+            event_type = str(event.get("type") or "").lower()
+            if event_type in ("goods_card", "product", "goods", "commodity"):
+                content = "[商品卡] 买家发来一张商品卡，请询问他想了解的商品或引导查看商品详情"
+            elif content in ("", "[商品]"):
+                if event_type in ("1000", "message") and not event.get("goods_id"):
+                    pass
+                else:
+                    content = "[商品卡] 买家发来一张商品卡，请询问他想了解的商品或引导查看商品详情"
             if not content or content.startswith("{"):
                 return
             conv_id = str(event.get("conv_id") or "")

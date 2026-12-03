@@ -89,18 +89,6 @@ def send_goods_link(params: SendGoodsLinkParams) -> str:
             logger.warning(f"拒绝发送无效商品 ID: goods_id={params.goods_id}, error={error_msg}")
             return f"发送失败：商品不属于当前店铺或已失效（{error_msg}）"
 
-        # 抖音：商品校验通过，但商品卡发送协议尚未逆向，返回明确提示
-        if is_douyin:
-            goods_name = product_info.get("goods_name", "该商品")
-            logger.info(
-                f"抖音商品校验通过，商品卡发送待接入: "
-                f"goods_id={params.goods_id}, goods_name={goods_name}"
-            )
-            return (
-                f"商品已找到：{goods_name}（ID: {params.goods_id}）。"
-                f"抖音渠道商品卡片发送功能待接入，建议转人工处理，"
-                f"或引导买家在店铺商品页查看该商品。"
-            )
 
         # 拼多多：商品校验通过，执行发送
         sender = get_sender(params.channel_type)

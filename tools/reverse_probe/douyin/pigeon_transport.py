@@ -463,6 +463,77 @@ class PigeonTransport:
             out.append(self._queue.get_nowait())
         return out
 
+    CARD_URL = "https://pigeon.jinritemai.com/backstage/sendCard"
+
+    def send_mallGoodsCard(self, conv_id: str, goods_id, biz_type: int = 2):
+        """发送商品卡（HTTP JSON 接口，2026-12 抓包实证）。
+
+        POST https://pigeon.jinritemai.com/backstage/sendCard
+        body: data_id=goods_id, card_type=goods_card, content="[商品]",
+              message_ext 内带 goods_id，security_conversation_id 由
+              security_receiver_id + shop_id 拼出。
+        """
+        state = self.conv_state.get(str(conv_id), {})
+        sec = state.get("security_receiver_id", "")
+        shop = state.get("shop_id", "")
+        if not sec or not shop:
+            try:
+                self._refresh_conv_context(conv_id)
+            except Exception:
+                pass
+            state = self.conv_state.get(str(conv_id), {})
+            sec = state.get("security_receiver_id", "")
+            shop = state.get("shop_id", "")
+        if not sec or not shop:
+            return {"success": False, "reason": "missing_conversation_context"}
+
+        message_ext = json.dumps({
+            "type": "goods_card",
+            "card_type": "goods_card",
+            "tag_valid": "1",
+            "goods_id": str(goods_id),
+            "source_key": "assistant_tool_send_product_card",
+            "p:uuid": str(uuid.uuid4()),
+        }, ensure_ascii=False)
+        body = {
+            "data_id": str(goods_id),
+            "card_type": "goods_card",
+            "content": "[商品]",
+            "message_ext": message_ext,
+            "backend_ext": {"service_entity_id": ""},
+            "security_conversation_id": f"{sec}:{shop}::2:1:pigeon",
+        }
+        # PigeonSession.cookies 已经是 "k=v; k=v" 形式的 Cookie 头
+        cookie_header = self.session.cookies or ""
+        request = urllib.request.Request(
+            self.CARD_URL,
+            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            method="POST",
+        )
+        request.add_header("Content-Type", "application/json")
+        if cookie_header:
+            request.add_header("Cookie", cookie_header)
+        try:
+            with urllib.request.urlopen(request, timeout=15) as response:
+                raw = response.read()
+                text = raw.decode("utf-8", "ignore")
+                try:
+                    payload = json.loads(text)
+                except Exception:
+                    payload = {}
+                ok = (
+                    response.status == 200
+                    and payload.get("code") == 0
+                    and (payload.get("data") or {}).get("success", True)
+                )
+                return {
+                    "success": bool(ok),
+                    "status": response.status,
+                    "body": text[:200],
+                }
+        except Exception as exc:
+            return {"success": False, "reason": type(exc).__name__}
+
     def send_text(self, conv_id: str, text: str, security_receiver_id: str = "",
                   shop_id: str = "", talk_id: str = "") -> bool:
         """按飞鸽完整协议发送文本，以商家侧回声确认真实投递。
