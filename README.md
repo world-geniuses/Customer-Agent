@@ -1,85 +1,101 @@
 # Agent-Customer
 
-电商AI客服桌面应用程序，基于 PyQt6 构建，支持多平台渠道集成，集成 AI 大模型实现智能自动回复。
-
-> **同作者产品：[回柚](https://huiuai.cn/?utm_source=github&utm_medium=readme&utm_campaign=customer_agent&utm_content=readme_top)**
->
-> 贴在聊天窗口旁边的话术面板和 AI 助手，适合由客服选择话术、确认回复的工作方式。支持 Windows 和 macOS；本地话术功能免费，团队版提供 AI 推荐与协作。
+电商 AI 客服桌面应用。基于 PyQt6 构建，支持拼多多、抖音渠道接入，通过大模型完成商品咨询、售后问答与自动回复。
 
 ## 下载安装
 
 > 普通用户无需配置 Python 环境，直接下载安装包即可使用。
 
-**下载地址**：<https://github.com/JC0v0/Customer-Agent/releases/latest>
+**下载地址**：<https://github.com/world-geniuses/Customer-Agent/releases>
 
-在页面的 **Assets** 中下载 `Agent-Customer-Setup-<版本号>.exe`（约 100 MB），双击运行即可安装。
+在 **Assets** 中下载对应平台的安装包：
+
+- Windows：`Agent-Customer-Setup-<版本号>.exe`，双击安装
+- macOS：`Agent-Customer-macOS-<版本号>.zip`，解压后拖动 `Agent-Customer.app` 到「应用程序」
+
+Windows 安装说明：
 
 - 安装到用户目录，**无需管理员权限**
-- 双击安装向导（中文）→ 桌面快捷方式 → 装完即用
-- 安装包已内置 Playwright 驱动，添加账号时自动调用本机已安装的 **Chrome 或 Edge** 浏览器完成登录，无需额外安装 Playwright 或 Chromium
+- 安装向导为中文，完成后生成桌面快捷方式
+- 已内置 Playwright 驱动，登录时自动调用本机已安装的 **Chrome 或 Edge**，无需额外安装浏览器
+
+macOS 说明：
+
+- 当前构建为未签名、未公证版本，首次打开若被 Gatekeeper 拦截，请右键 → 打开
+- 需要本机安装 Chrome，登录和商品抓取使用系统浏览器
+- 用户数据写入 `~/Library/Application Support/Agent-Customer/`
 
 ## 功能特性
 
-- **多渠道支持**：目前支持拼多多平台 WebSocket 实时消息接收
-- **AI 智能回复**：基于自研 Agent 框架（不依赖 Agno），多轮工具调用 + 会话上下文管理
-- **AI 主动推荐**：客服代理可主动获取商品列表、发送商品卡片给用户
-- **双知识库体系**：产品知识库 + 客服知识库，分别检索商品信息与售后/物流/退款等政策
-- **商品知识自动同步**：从拼多多 API 拉取商品列表，调用多模态 LLM 提取产品知识入库
-- **关键词转人工**：自动识别用户意图，支持关键词触发转人工服务
-- **消息队列处理**：异步消息队列 + 处理器链，支持高并发场景
-- **自动重连机制**：WebSocket 连接支持断线自动重连和心跳检测
+- **多渠道接入**：拼多多、抖音（飞鸽）双渠道，支持店铺与账号管理
+- **AI 智能回复**：自研 Agent 框架，多轮工具调用 + 会话上下文管理
+- **订单与物流查询**：按会话买家查询订单状态、物流进度
+- **主动推荐商品**：Agent 可获取商品列表并向买家发送商品卡片
+- **三层知识库**：商品链接知识、产品知识、客服知识，分别覆盖链接信息、产品本体和售后政策
+- **知识检索**：SQLite FTS5 + BM25，可选接入智谱向量模型做语义混合检索
+- **商品知识同步**：从平台 API 拉取商品链接，调用多模态 LLM 提取链接知识入库
+- **关键词转人工**：识别买家意图，支持关键词触发转人工
+- **消息队列处理**：异步队列 + 处理器链，支持多账号并发
+- **自动重连**：WebSocket 断线重连与心跳检测
 
 ### AI Agent 可用工具
 
 | 工具名称 | 功能描述 |
 |----------|----------|
-| `get_shop_products` | 获取店铺商品列表（支持价格区间、销量、库存、标签等） |
-| `send_goods_link` | 向用户发送商品卡片链接 |
-| `get_product_knowledge` | 查询指定商品的详细知识（成分、规格、用法、价格等） |
+| `get_shop_products` | 获取店铺在售商品列表（价格、销量、库存、标签等） |
+| `send_goods_link` | 向买家发送商品卡片 |
+| `get_product_knowledge` | 按 `goods_id` 查询商品链接知识，并附带已绑定产品的知识 |
+| `search_product_knowledge` | 按关键词搜索产品知识（成分、功效、适用人群、用法） |
 | `search_customer_service_knowledge` | 搜索客服知识库（售后、物流、退款等政策问答） |
+| `query_order_status` | 查询当前买家订单状态与物流 |
 | `transfer_conversation` | 转接会话给人工客服 |
 
-## 同作者产品：回柚
+## 知识库
 
-如果你的客服工作以人工接待为主，可以看看回柚：它贴在现有聊天窗口旁边，让客服更快找到话术，并参考 AI 建议完成回复。
+知识库分为三类，相互独立又可以通过绑定关联：
 
-- **常用话术随手可用**：文字、图片和附件点选发送，支持快捷键。
-- **AI 给建议，客服确认发送**：根据商品知识和店铺规则生成带依据的回复，可修改后再发送（团队版）。
-- **好回复沉淀给团队**：支持话术同步、客服提交和主管审核（团队版）。
-- **Windows / macOS 都能用**：macOS 支持 Apple 芯片；本地话术功能免费，不登录也能使用。
+| 类型 | 作用域 | 内容 |
+|---|---|---|
+| 商品链接知识 | 店铺 + `goods_id` | 链接标题、价格、规格、该链接的提取内容 |
+| 产品知识 | 全局，跨店铺共享 | 产品名称、别名、分类、成分、功效、适用人群、使用方法 |
+| 客服知识 | 店铺 | 售后、物流、退款、发货等问答，支持标签、相似问法、优先级 |
 
-<a href="https://huiuai.cn/?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=customer_agent&amp;utm_content=readme_demo">
-  <img src="assets/huiyou/reply-demo.gif" alt="回柚界面演示：识别买家问题、给出带依据的 AI 建议、客服确认填入聊天框" width="340">
-</a>
+使用方式：
 
-*界面演示中的买家、商品和话术均为演示数据。AI 推荐和团队协作属于团队版，可在官网了解功能与试用方式。*
+1. 在「商品链接知识」同步平台商品，自动提取链接内容；
+2. 在「产品知识」维护产品本体知识，可手动绑定链接，也可从现有链接按名称批量生成；
+3. 一个链接可以绑定多个产品，一个产品可以被多个店铺的多个链接复用；
+4. 检索产品知识时只命中当前店铺已绑定且启用的产品。
 
-**[了解回柚并下载免费本地版](https://huiuai.cn/?utm_source=github&utm_medium=readme&utm_campaign=customer_agent&utm_content=readme_intro)**
+检索策略：
+
+- 默认使用 FTS5 倒排索引 + jieba 分词 + BM25 排序；
+- 查询词先做 AND 精确匹配，无结果再放宽为 OR；
+- FTS 不可用或未命中时回退到 `LIKE`；
+- 在「设置 → 向量模型供应商」启用智谱 `embedding-3` 后，链接知识与产品知识会额外生成向量，检索时用 RRF 融合关键词与语义结果；
+- 产品知识不区分店铺，但检索范围按当前店铺的绑定关系过滤。
 
 ## 环境要求
 
 - Python >= 3.11
 - Windows：可构建并分发 exe 安装包
-- macOS 11+（Apple Silicon）：可源码运行，或构建未签名、未公证的本地 `.app`；需要本机安装 Chrome（登录和商品抓取使用系统浏览器）
+- macOS 11+（Apple Silicon）：可源码运行，或构建未签名、未公证的本地 `.app`
+- 登录与商品抓取需要本机安装 Chrome 或 Edge
 
-## 安装
+## 安装与启动
 
 ```bash
-# 安装依赖
 uv sync
-```
-
-## 启动
-
-```bash
 python app.py
 ```
 
 ## 配置
 
-首次运行后会生成 `config.json`。推荐在“系统设置 → LLM 模型配置”中填写 API Key；示例、日志和 CI 都不需要环境变量，也不包含真实密钥。
+首次运行会生成 `config.json`。推荐在「系统设置」中完成配置，示例、日志和 CI 都不包含真实密钥。
 
-应用通过 LiteLLM 直接调用 Chat Completions，不需要单独启动 LiteLLM Proxy。设置页提供以下六个供应商：
+### LLM 模型配置
+
+应用通过 LiteLLM 直接调用 Chat Completions，不需要单独启动 LiteLLM Proxy。设置页提供以下供应商：
 
 | 设置页供应商 | LiteLLM 路由前缀 | 默认 Base URL | Base URL 规则 |
 | --- | --- | --- | --- |
@@ -92,13 +108,27 @@ python app.py
 
 每个供应商都需要手动填写模型标识和 API Key。OpenAI-compatible 不会套用内置供应商的模型命名规则；例如可以填写组织内部模型名和其 HTTPS 端点。
 
-端点安全规则：远程端点必须使用 HTTPS 并保持证书校验；带账号密码的 URL、云实例元数据/链路本地地址和跨主机重定向会被拒绝。本地或私有端点（如本机或局域网内的 Ollama、LM Studio，可使用 HTTP）只有在设置页明确选择“允许本地或私有端点”后才可使用。使用自定义端点或能力未知的模型调用工具时，设置页会显示未验证状态并要求基于当前供应商、模型、端点和工具策略确认；明确不支持工具调用的模型不能启用，应用不会静默关闭工具。
+端点安全规则：远程端点必须使用 HTTPS 并保持证书校验；带账号密码的 URL、云实例元数据/链路本地地址和跨主机重定向会被拒绝。本地或私有端点（如本机或局域网内的 Ollama、LM Studio，可使用 HTTP）只有在设置页明确选择「允许本地或私有端点」后才可使用。使用自定义端点或能力未知的模型调用工具时，设置页会显示未验证状态并要求确认；明确不支持工具调用的模型不能启用，应用不会静默关闭工具。
 
-旧版本没有 `llm.provider` 的配置会在加载时迁移：历史 Ark/火山引擎端点迁移为 `volcengine`，其他无法识别的自定义端点迁移为 `openai_compatible`，模型名、端点和 API Key 保持不变。API Key 仍使用 Windows DPAPI 保护后落盘。
+旧版本没有 `llm.provider` 的配置会在加载时迁移：历史 Ark/火山引擎端点迁移为 `volcengine`，其他无法识别的自定义端点迁移为 `openai_compatible`，模型名、端点和 API Key 保持不变。API Key 使用 Windows DPAPI 保护后落盘。
 
 保存成功只更新新的 profile。已经运行的账号继续使用自己的 profile 快照，需要按现有账号停止/重新启动流程后才会使用新配置。
 
-产品知识同步会把必要的商品文本和图片发送给所选供应商。供应商侧的数据保留、训练、跨境传输和隐私政策由用户与供应商自行确认；应用不会声称可以控制供应商的留存策略，也不会发送 API Key、Cookie、授权头或内部 profile 字段。
+### 向量模型供应商
+
+在「系统设置 → 向量模型供应商」中配置：
+
+| 字段 | 默认值 |
+|---|---|
+| 供应商 | 智谱 / Zhipu |
+| API Base URL | `https://open.bigmodel.cn/api/paas/v4` |
+| 模型 | `embedding-3` |
+| 维度 | 1024（可选 256 / 512 / 1024 / 2048） |
+| 启用语义检索 | 默认关闭 |
+
+修改模型或维度后需要重建索引。启用前建议先在「测试连接」确认 Key 可用；未启用时知识检索仍然使用 FTS5 + BM25，不受影响。
+
+产品知识同步会把必要的商品文本和图片发送给所选供应商。供应商侧的数据保留、训练、跨境传输和隐私政策由用户与供应商自行确认；应用不会发送 API Key、Cookie、授权头或内部 profile 字段。
 
 ## 开发规范
 
@@ -144,7 +174,7 @@ python scripts/build_mac_app.py --clean
 
 - 构建脚本会生成 `.icns`、调用 PyInstaller 的 `BUNDLE`，并做 ad-hoc 签名；**不包含 Developer ID 签名和 Apple 公证**。
 - 首次打开若被 Gatekeeper 拦截，请右键 → 打开，或执行 `xattr -dr com.apple.quarantine dist/Agent-Customer.app`。
-- macOS 版会使用本机已安装的 Chrome/Edge 完成登录和商品抓取，不内置 Chromium。
+- macOS 版使用本机已安装的 Chrome/Edge 完成登录和商品抓取，不内置 Chromium。
 - 用户数据写入 `~/Library/Application Support/Agent-Customer/`。
 - 当前 macOS 上 API Key、账号 Cookie 和密码仍按非 Windows 回退策略以明文写入配置/数据库；正式分发前应接入 Keychain。
 
@@ -153,8 +183,8 @@ python scripts/build_mac_app.py --clean
 推送 `v*` 格式的 tag 会触发 GitHub Actions 自动构建并发布 Release：
 
 ```bash
-git tag v1.4
-git push origin v1.4
+git tag v1.6.0
+git push origin v1.6.0
 ```
 
 构建产物（`Agent-Customer-Setup-<版本号>.exe`）会自动上传到该 tag 对应的 Release 页，即上文「下载安装」的来源。
@@ -166,21 +196,20 @@ text
 Agent-Customer/
 ├── Agent/                  # AI 代理模块（自研 Agent 框架）
 │   └── CustomerAgent/
-│       ├── custom/         # 自研实现：LLM 客户端、会话管理、工具执行器
-│       └── tools/          # Agent 工具集（商品/知识/转人工）
+│       ├── custom/         # LLM 客户端、会话管理、工具执行器、Prompt 构建
+│       └── tools/          # Agent 工具集（商品/知识/订单/转人工）
 ├── Channel/                # 渠道集成
-│   └── pinduoduo/
-│       ├── core/           # 连接、生命周期、状态、消息处理拆分模块
-│       └── utils/API/      # 拼多多 API 封装
+│   ├── pinduoduo/          # 拼多多
+│   └── douyin/             # 抖音（飞鸽）
 ├── Message/                # 消息处理（队列 + 处理器链）
 │   ├── core/               # consumer / handlers / queue
 │   └── handlers/           # 预处理器、AI、关键词处理器
 ├── bridge/                 # 桥接模块（Context/Reply/SendService）
 ├── core/                   # 核心服务（DI 容器、连接状态）
-├── database/               # 数据库（SQLAlchemy + 知识服务 + 商品同步）
-├── service/                # 服务层（账号/关键词服务薄封装）
+├── database/               # 数据模型、知识服务、FTS/向量索引、商品同步
+├── service/                # 服务层（账号/关键词/知识导入导出）
 ├── ui/                     # PyQt6 用户界面
-├── utils/                  # 工具模块（日志、路径等）
+├── utils/                  # 工具模块（日志、路径、LLM 与向量模型客户端）
 ├── scripts/                # 构建与抓包脚本
 └── app.py                  # 应用入口
 ```
@@ -192,13 +221,10 @@ Agent-Customer/
 | UI 框架 | PyQt6 + pyqt6-fluent-widgets |
 | AI 框架 | 自研 Agent 框架 + LiteLLM 直接异步调用 |
 | 数据库 | SQLAlchemy + SQLite |
-| 中文分词 | jieba（知识库检索） |
+| 知识检索 | SQLite FTS5 + BM25 + jieba；可选 sqlite-vec 向量检索 |
+| 向量模型 | 智谱 embedding-3（可切换维度） |
 | Token 统计 | tiktoken |
 | 异步通信 | asyncio + websockets |
 | 文档解析 | pypdf + python-docx + openpyxl + xlrd |
 | 日志 | Loguru |
 | 配置 | Pydantic |
-
-## License
-
-MIT
