@@ -103,7 +103,9 @@ def send_goods_link(params: SendGoodsLinkParams) -> str:
             )
 
         # 拼多多：商品校验通过，执行发送
-        sender = get_sender()
+        sender = get_sender(params.channel_type)
+        if sender is None:
+            return "发送失败：当前渠道暂不支持发送商品卡片"
         result = sender.send_product_card(str(params.shop_id), str(params.user_id), str(params.recipient_uid), params.goods_id, biz_type=2)
 
         if result and result.get("success"):

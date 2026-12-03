@@ -204,14 +204,14 @@ class LifecycleMixin:
             if connected:
                 await self._pigeon_wait(shop_id, user_id, username, on_success, on_failure)
                 return
-            if getattr(self, "use_bridge", False):
+            if getattr(self, "use_bridge", True):
                 self.logger.warning(f"消息通道回退浏览器桥: {shop_id}-{username}")
                 await self._init_bridge(shop_id, user_id, username, on_success, on_failure)
                 return
             raise ConnectionError("飞鸽 pigeon 会话不可用，请重新登录以刷新会话凭据")
 
         # 方案A：浏览器桥模式（默认兜底）。绕过 pigeon 签名/WS protobuf，直接驱动飞鸽网页。
-        if getattr(self, "use_bridge", False):
+        if getattr(self, "use_bridge", True):
             await self._init_bridge(shop_id, user_id, username, on_success, on_failure)
             return
 
@@ -511,9 +511,23 @@ class LifecycleMixin:
                 )
                 return False
 
-            transport = PigeonTransport(
-                PigeonSession.from_json(str(session_path)), PIGEON_TEMPLATE_PATH
-            )
+            # 发送帧模板（dy_send_capture.json）由抓包生成，不随源码分发；
+            # 缺失时必须给出可执行的提示，而不是让 FileNotFoundError 冒泡。
+            try:
+                transport = PigeonTransport(
+                    PigeonSession.from_json(str(session_path)), PIGEON_TEMPLATE_PATH
+                )
+            except FileNotFoundError:
+                self.status_manager.update_status(
+                    shop_id, user_id, username, ConnectionState.ERROR,
+                    "missing_pigeon_template",
+                )
+                self.logger.error(
+                    f"发送帧模板缺失: {PIGEON_TEMPLATE_PATH}，"
+                    f"pigeon 通道无法启动（{shop_id}-{username}）；"
+                    "请重新抓包补齐模板，或改用浏览器桥模式"
+                )
+                return False
             try:
                 ok = await asyncio.to_thread(transport.connect, 15)
             except Exception as e:

@@ -292,17 +292,35 @@ class PigeonTransport:
         d = json.load(open(template_path, encoding="utf-8"))
         frames = [__import__("base64").b64decode(f["b64"]) for f in d["ws_sent"] if "b64" in f]
         self._frames_by_cmd = {cmd: frame for frame in frames if (cmd := _cmd_of(frame))}
-        self._handshake = frames[0:2]      # 10008 / 10009
-        self._send_tmpl = frames[8]        # 10018 发送帧模板
-        # 10011 注册帧（含 shop_id，让服务端把连接归属到店铺；缺它收不到任何推送）
-        self._register = next((f for f in frames if _cmd_of(f) == 10011), None)
-        self._send_tmpl = self._frames_by_cmd.get(10018)
-        # 10013 打开会话帧：发送前必须针对当前会话补发，否则已关闭会话会 ACK
+        self._handshake = frames[0:2]
+        # 发送帧按结构识别（payload 的 type=text），不能写死命令号：
+        # 2026-12 实测网页端发送命令已从 10018 变为 10016。
+        self._send_tmpl = next((f for f in frames if self._is_text_send_frame(f)), None)
+        if self._send_tmpl is None:
+            self._send_tmpl = self._frames_by_cmd.get(10018)
+        # 注册帧：旧版 10011，新版 10012
+        self._register = self._frames_by_cmd.get(10011) or self._frames_by_cmd.get(10012)
+        # 打开会话帧：发送前必须针对当前会话补发，否则已关闭会话会 ACK
         # 但不会实际投递到买家端。
-        self._open_conversation = next((f for f in frames if _cmd_of(f) == 10013), None)
-        self._start_conversation = self._frames_by_cmd.get(10016)
+        self._open_conversation = next(
+            (f for f in frames if _cmd_of(f) in (10013, 10014)), None
+        )
+        # 新会话起始帧；旧版是 10016，新版 10016 已被发送帧占用
+        start = self._frames_by_cmd.get(10016)
+        self._start_conversation = start if start is not self._send_tmpl else None
         # 保存模板帧自身凭据（当外部传入的 session 与模板同源时使用）
         self._tmpl_session = self._extract_session(frames[0])
+
+    @staticmethod
+    def _is_text_send_frame(frame: bytes) -> bool:
+        """判断一帧是否为「发送文本」帧：payload kv 的 type=text。"""
+        try:
+            f8 = get_bytes_field(frame, 8)
+            inner = get_bytes_field(f8, 8) if f8 else None
+            payload = get_bytes_field(inner, 100) if inner else None
+            return bool(payload) and _kvmap(payload).get("type") == "text"
+        except Exception:
+            return False
 
     @staticmethod
     def _load_image_send_template():
@@ -563,13 +581,17 @@ class PigeonTransport:
             await asyncio.sleep(pause)
 
         async def send_start_and_text(short_id):
-            start_frame = self._rebuild_start_conversation_frame(
-                conv_id, security_receiver_id, shop_id, self._ack_ticket, short_id
-            )
-            if not start_frame:
-                return "missing_start_template"
-            await self._ws.send(start_frame)
-            await asyncio.sleep(0.3)
+            # 旧协议：10016 开始会话 → 10017 → 10018 文本。
+            # 新协议（2026-12 实测）：10016 本身就是带正文的发送帧，
+            # 没有独立的开始会话帧，直接发文本帧即可。
+            if self._start_conversation is not None:
+                start_frame = self._rebuild_start_conversation_frame(
+                    conv_id, security_receiver_id, shop_id, self._ack_ticket, short_id
+                )
+                if not start_frame:
+                    return "missing_start_template"
+                await self._ws.send(start_frame)
+                await asyncio.sleep(0.3)
             # 10017：抓包序列里紧跟 10016 的会话确认帧，缺它会丢正文。
             #
             # 2026-11-11 01:10 真机定位：浏览器的完整发送序列是
@@ -578,8 +600,9 @@ class PigeonTransport:
             # 宽容，照样投递；一旦会话被平台智能客服接过、或超时关闭后重开，
             # 缺 10017 的正文帧会拿到 ACK code=0 但被静默丢弃（text_no_echo）。
             await send_control(10017, pause=0.12)
+            text_command = _cmd_of(self._send_tmpl) if self._send_tmpl else 10018
             text_frame = self._rebuild_message_frame(
-                10018, conv_id, text, security_receiver_id, shop_id,
+                text_command, conv_id, text, security_receiver_id, shop_id,
                 self._ack_ticket, short_id,
             )
             if not text_frame:
@@ -1163,7 +1186,7 @@ class PigeonTransport:
         return replace_bytes_field(frame, 8, f8_with_sign) if f8_with_sign != f8 else frame
 
     def _rebuild_send_frame(self, conv_id, text, security_receiver_id, shop_id):
-        """基于模板帧重建发送帧（10018）。"""
+        """基于模板帧重建发送帧（命令号随版本变化，模板按结构识别）。"""
         tmpl = self._send_tmpl
         new_ts = int(time.time() * 1000)
         # 网页端为这两个去重/追踪字段分别生成 RFC 4122 UUID 字符串

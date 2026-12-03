@@ -91,6 +91,10 @@ class DouyinChannel(ConnectionMixin, MessageHandlerMixin, LifecycleMixin, Status
         self._account_agent = None
         self._account_key = None
 
+        # 传输层：pigeon 不可用（模板/凭据缺失）时回退浏览器桥。
+        # 干净环境没有抓包模板，默认回退才能跑通；如需强制纯协议可配置关闭。
+        self.use_bridge = bool(config.get("douyin_use_bridge", True))
+
         # WebSocket优化功能
         self.reconnect_config = ReconnectConfig()
         self.heartbeat_config = HeartbeatConfig()

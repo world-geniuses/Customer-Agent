@@ -63,3 +63,6 @@ CLAUDE.md
 
 # 本地文档（设计说明、协议参考等，不纳入版本库）
 docs/
+
+# 抖音飞鸽抓包登录态（含 cookie，禁止入库）
+tools/reverse_probe/douyin/profile_v2/

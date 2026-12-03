@@ -139,6 +139,11 @@ a = Analysis(
         "requests",
         "urllib3",
         "charset_normalizer",
+        # === 抖音 pigeon 协议（tools 无 __init__.py，需显式声明） ===
+        "tools.reverse_probe.douyin.pigeon_transport",
+        "tools.reverse_probe.douyin.pigeon_http",
+        "tools.reverse_probe.douyin.pigeon_proto",
+        "tools.reverse_probe.douyin.pigeon_conv_list",
         # === 浏览器自动化 ===
         "playwright",
         "playwright._impl",
