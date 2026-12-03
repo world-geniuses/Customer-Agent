@@ -12,6 +12,7 @@ import jieba
 from utils.logger_loguru import get_logger
 from database.models import Base, Channel, ProductKnowledge, CustomerServiceKnowledge, Shop
 from database.db_manager import db_manager
+from database.knowledge_fts import KnowledgeFTS
 
 logger = get_logger("KnowledgeService")
 
@@ -25,11 +26,39 @@ class KnowledgeService:
         self.session_factory = db_manager.Session
         # 确保知识库相关的表存在
         Base.metadata.create_all(db_manager.engine)
+        # FTS5 索引是可选增强；不可用时检索自动回退 LIKE。
+        self._fts = KnowledgeFTS(db_manager.engine)
         logger.info("KnowledgeService 初始化成功，复用全局数据库连接")
 
     def get_session(self) -> Session:
         """获取数据库会话"""
         return self.session_factory()
+
+    def _index_product(self, product: Optional[ProductKnowledge]) -> None:
+        """Keep the optional FTS index in sync without affecting the write."""
+        if product is None:
+            return
+        self._fts.index_product(
+            product.id,
+            product.shop_id,
+            product.goods_name,
+            product.extracted_content,
+            product.specifications,
+        )
+
+    def _index_customer_service(
+        self, cs: Optional[CustomerServiceKnowledge]
+    ) -> None:
+        if cs is None:
+            return
+        self._fts.index_customer_service(
+            cs.id,
+            cs.shop_id,
+            cs.title,
+            cs.content,
+            cs.tags,
+            bool(cs.enabled),
+        )
 
     # ========== 产品知识 ==========
 
@@ -135,6 +164,7 @@ class KnowledgeService:
                 )
             )
             result = session.scalar(stmt)
+            self._index_product(result)
             logger.info(f"产品知识保存成功: shop_id={shop_id}, goods_id={goods_id}")
             return result
 
@@ -186,6 +216,12 @@ class KnowledgeService:
                 return False
 
             session.commit()
+            self._index_product(session.scalar(
+                select(ProductKnowledge).where(
+                    ProductKnowledge.shop_id == shop_id,
+                    ProductKnowledge.goods_id == goods_id,
+                )
+            ))
             if extraction_succeeded:
                 logger.info(f"产品提取内容更新成功: shop_id={shop_id}, goods_id={goods_id}")
             else:
@@ -202,6 +238,7 @@ class KnowledgeService:
                 return False
             session.delete(product)
             session.commit()
+            self._fts.delete_product(product_id)
             logger.info(f"产品知识删除成功: id={product_id}")
             return True
 
@@ -212,6 +249,7 @@ class KnowledgeService:
                 ProductKnowledge.shop_id == shop_id
             ).delete()
             session.commit()
+            self._fts.delete_shop_type(shop_id, "product")
             logger.info(f"清空店铺产品知识: shop_id={shop_id}, deleted={count}")
             return count
 
@@ -267,6 +305,7 @@ class KnowledgeService:
             )
             session.add(cs)
             session.commit()
+            self._index_customer_service(cs)
             logger.info(f"客服知识添加成功: shop_id={shop_id}, title={title}")
             return cs
 
@@ -292,6 +331,7 @@ class KnowledgeService:
             if enabled is not None:
                 cs.enabled = enabled
             session.commit()
+            self._index_customer_service(cs)
             logger.info(f"客服知识更新成功: id={cs_id}")
             return cs
 
@@ -303,6 +343,7 @@ class KnowledgeService:
                 return False
             session.delete(cs)
             session.commit()
+            self._fts.delete_customer_service(cs_id)
             logger.info(f"客服知识删除成功: id={cs_id}")
             return True
 
@@ -356,6 +397,7 @@ class KnowledgeService:
                 success += 1
 
             session.commit()
+        self._fts.rebuild_shop(shop_id)
         logger.info(f"批量导入客服知识: shop_id={shop_id}, success={success}, skipped={skipped}")
         return success, skipped
 
@@ -415,6 +457,86 @@ class KnowledgeService:
             logger.warning(f"未找到店铺: shop_id={shop_id}")
             return None
 
+    @staticmethod
+    def _products_by_ids(
+        session: Session, ids: List[int]
+    ) -> List[ProductKnowledge]:
+        if not ids:
+            return []
+        rows = session.scalars(
+            select(ProductKnowledge).where(ProductKnowledge.id.in_(ids))
+        ).all()
+        by_id = {row.id: row for row in rows}
+        return [by_id[item_id] for item_id in ids if item_id in by_id]
+
+    @staticmethod
+    def _customer_service_by_ids(
+        session: Session, ids: List[int]
+    ) -> List[CustomerServiceKnowledge]:
+        if not ids:
+            return []
+        rows = session.scalars(
+            select(CustomerServiceKnowledge).where(
+                and_(
+                    CustomerServiceKnowledge.id.in_(ids),
+                    CustomerServiceKnowledge.enabled == True,
+                )
+            )
+        ).all()
+        by_id = {row.id: row for row in rows}
+        return [by_id[item_id] for item_id in ids if item_id in by_id]
+
+    @staticmethod
+    def _search_products_like(
+        session: Session,
+        shop_id: int,
+        query: str,
+        limit: int,
+    ) -> List[ProductKnowledge]:
+        conditions = [ProductKnowledge.shop_id == shop_id]
+        for word in jieba.cut_for_search(query.strip()):
+            if len(word.strip()) >= 2:
+                conditions.append(
+                    or_(
+                        ProductKnowledge.goods_name.contains(word),
+                        ProductKnowledge.extracted_content.contains(word),
+                    )
+                )
+        stmt = (
+            select(ProductKnowledge)
+            .where(and_(*conditions))
+            .order_by(ProductKnowledge.created_at.desc())
+            .limit(limit)
+        )
+        return list(session.scalars(stmt))
+
+    @staticmethod
+    def _search_customer_service_like(
+        session: Session,
+        shop_id: int,
+        query: str,
+        limit: int,
+    ) -> List[CustomerServiceKnowledge]:
+        conditions = [
+            CustomerServiceKnowledge.shop_id == shop_id,
+            CustomerServiceKnowledge.enabled == True,
+        ]
+        for word in jieba.cut_for_search(query.strip()):
+            if len(word.strip()) >= 2:
+                conditions.append(
+                    or_(
+                        CustomerServiceKnowledge.title.contains(word),
+                        CustomerServiceKnowledge.content.contains(word),
+                    )
+                )
+        stmt = (
+            select(CustomerServiceKnowledge)
+            .where(and_(*conditions))
+            .order_by(CustomerServiceKnowledge.created_at.desc())
+            .limit(limit)
+        )
+        return list(session.scalars(stmt))
+
     def search_knowledge(
         self,
         shop_id: int,
@@ -425,6 +547,12 @@ class KnowledgeService:
     ) -> Dict[str, Any]:
         """
         检索知识库
+
+        策略：
+        - goods_id 非空：按商品 ID 精确查产品知识；
+        - query 非空：优先 FTS5 + BM25（jieba 预分词，查询词 OR 召回），
+          FTS 不可用或该类型无命中时回退旧的 LIKE AND；
+        - query 为空：返回该店铺最新的产品和客服知识。
 
         Args:
             shop_id: 店铺原始ID
@@ -457,41 +585,34 @@ class KnowledgeService:
                     result["product_knowledge"] = [product]
             # 如果有关键词查询
             elif query and query.strip():
-                # 分词
-                words = jieba.cut_for_search(query.strip())
-                product_conditions = [ProductKnowledge.shop_id == db_shop_id]
-                cs_conditions = [
-                    CustomerServiceKnowledge.shop_id == db_shop_id,
-                    CustomerServiceKnowledge.enabled == True,
-                ]
-
-                # 对每个关键词添加 LIKE 条件
-                for word in words:
-                    if len(word.strip()) >= 2:  # 太短的词忽略
-                        product_conditions.append(
-                            or_(
-                                ProductKnowledge.goods_name.contains(word),
-                                ProductKnowledge.extracted_content.contains(word),
-                            )
-                        )
-                        cs_conditions.append(
-                            or_(
-                                CustomerServiceKnowledge.title.contains(word),
-                                CustomerServiceKnowledge.content.contains(word),
-                            )
-                        )
-
-                # 查询产品知识
-                stmt_p = select(ProductKnowledge).where(and_(*product_conditions))\
-                    .order_by(ProductKnowledge.created_at.desc())\
-                    .limit(limit)
-                result["product_knowledge"] = list(session.scalars(stmt_p))
-
-                # 查询客服知识
-                stmt_cs = select(CustomerServiceKnowledge).where(and_(*cs_conditions))\
-                    .order_by(CustomerServiceKnowledge.created_at.desc())\
-                    .limit(limit)
-                result["customer_service_knowledge"] = list(session.scalars(stmt_cs))
+                self._fts.ensure_index()
+                if self._fts.available:
+                    product_ids = self._fts.search(
+                        db_shop_id, query, limit, "product"
+                    )
+                    cs_ids = self._fts.search(
+                        db_shop_id, query, limit, "customer_service"
+                    )
+                    products = self._products_by_ids(
+                        session, product_ids or []
+                    )
+                    cs_list = self._customer_service_by_ids(
+                        session, cs_ids or []
+                    )
+                    # FTS 没命中时保留旧 LIKE 结果，避免分词差异造成硬回退。
+                    result["product_knowledge"] = products or self._search_products_like(
+                        session, db_shop_id, query, limit
+                    )
+                    result["customer_service_knowledge"] = cs_list or self._search_customer_service_like(
+                        session, db_shop_id, query, limit
+                    )
+                else:
+                    result["product_knowledge"] = self._search_products_like(
+                        session, db_shop_id, query, limit
+                    )
+                    result["customer_service_knowledge"] = self._search_customer_service_like(
+                        session, db_shop_id, query, limit
+                    )
             else:
                 # 没有关键词，返回最新的产品知识和客服知识
                 stmt_p = select(ProductKnowledge).where(ProductKnowledge.shop_id == db_shop_id)\
