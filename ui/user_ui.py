@@ -1087,6 +1087,9 @@ class UserManagerWidget(QFrame):
             )
 
             if success:
+                # 登录已经成功（cookies/会话都已入库），直接标记在线，
+                # 不需要用户再点一次「验证」。
+                account_service.update_account_status(channel_name, shop_id, user_id, 1)
                 QMessageBox.information(self, "成功", f"账号 '{username}' 已成功添加到店铺 '{shop_name}'！")
                 self.reloadAccounts()
             else:
