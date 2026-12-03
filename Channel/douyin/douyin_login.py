@@ -440,7 +440,9 @@ class DouyinLogin():
                 "msToken": session.get("msToken"),
             }, ensure_ascii=False)
         except Exception as e:
-            self.logger.error(f"登录失败: {type(e).__name__}")
+            self.logger.error(
+                f"登录失败: {type(e).__name__}: {str(e)[:200]}"
+            )
             return False
         finally:
             if context:
@@ -584,8 +586,20 @@ class DouyinLogin():
                     f"pigeon_sign={captured['pigeon_sign'][:14]}..."
                 )
 
+        # 登录跳转后原标签页可能被替换/关闭（抖音登录页会重开窗口），
+        # 这里切到当前存活的页面再挂监听，否则 goto 会抛 TargetClosedError。
+        if page.is_closed():
+            live = [pg for pg in page.context.pages if not pg.is_closed()]
+            page = live[-1] if live else await page.context.new_page()
         page.on("websocket", on_ws)
-        await page.goto(DouyinLogin.WORKSPACE_URL, wait_until="domcontentloaded", timeout=60000)
+        try:
+            await page.goto(DouyinLogin.WORKSPACE_URL, wait_until="domcontentloaded", timeout=60000)
+        except Exception as exc:
+            self.logger.warning(f"打开飞鸽工作台失败，重试一次: {type(exc).__name__}: {str(exc)[:120]}")
+            live = [pg for pg in page.context.pages if not pg.is_closed()]
+            page = live[-1] if live else await page.context.new_page()
+            page.on("websocket", on_ws)
+            await page.goto(DouyinLogin.WORKSPACE_URL, wait_until="commit", timeout=60000)
         deadline = asyncio.get_event_loop().time() + 40
         while asyncio.get_event_loop().time() < deadline:
             if captured.get("token") and captured.get("pigeon_sign"):
