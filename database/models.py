@@ -84,6 +84,13 @@ class Keyword(Base):
 
 
 class ProductKnowledge(Base):
+    """商品链接知识：一个店铺下的一个商品链接。
+
+    表名与类名沿用历史命名，但语义是「链接」而非「产品」：
+    同一产品可以对应多个店铺、多个 goods_id 的链接。产品本身的知识
+    存放在 :class:`Product`，两者通过 :class:`ProductLinkBinding` 关联。
+    """
+
     __tablename__ = "product_knowledge"
     __table_args__ = (
         UniqueConstraint("shop_id", "goods_id", name="uix_product_knowledge_shop_goods"),
@@ -108,6 +115,67 @@ class ProductKnowledge(Base):
 
     def __repr__(self):
         return f"<ProductKnowledge(goods_id='{self.goods_id}', goods_name='{self.goods_name}')>"
+
+
+class Product(Base):
+    """产品知识：跨店铺、跨链接共享的产品本体。
+
+    链接负责价格、规格、活动等店铺相关内容；产品负责成分、功效、
+    适用人群、使用方法等与销售渠道无关的知识。
+    """
+
+    __tablename__ = "products"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    name = Column(String(255), nullable=False)
+    aliases = Column(Text, nullable=True)
+    category = Column(String(100), nullable=True)
+    tags = Column(String(255), nullable=True)
+    content = Column(Text, nullable=True)
+    enabled = Column(Boolean, default=True, nullable=False)
+    source = Column(String(32), default="manual", nullable=False)
+    content_hash = Column(String(64), nullable=True)
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+    def __repr__(self):
+        return f"<Product(name='{self.name}')>"
+
+
+class ProductLinkBinding(Base):
+    """商品链接与产品之间的多对多绑定。
+
+    一个链接可以绑定多个产品（例如组合装同时属于多个单品），
+    一个产品也可以被多个店铺的多个链接复用。
+    """
+
+    __tablename__ = "product_link_bindings"
+    __table_args__ = (
+        UniqueConstraint(
+            "product_id", "product_knowledge_id",
+            name="uix_product_link_binding",
+        ),
+        Index("ix_product_link_bindings_link", "product_knowledge_id"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    product_id = Column(
+        Integer,
+        ForeignKey("products.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    product_knowledge_id = Column(
+        Integer,
+        ForeignKey("product_knowledge.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    created_at = Column(DateTime, default=datetime.now)
+
+    def __repr__(self):
+        return (
+            f"<ProductLinkBinding(product_id={self.product_id}, "
+            f"link_id={self.product_knowledge_id})>"
+        )
 
 
 class CustomerServiceKnowledge(Base):
@@ -153,7 +221,12 @@ class KnowledgeChunk(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     knowledge_type = Column(String(32), nullable=False)
     knowledge_id = Column(Integer, nullable=False)
-    shop_id = Column(Integer, ForeignKey("shops.id", ondelete="CASCADE"), nullable=False)
+    # 产品知识是全局的，不归属店铺；链接/客服知识仍然带 shop_id。
+    shop_id = Column(
+        Integer,
+        ForeignKey("shops.id", ondelete="CASCADE"),
+        nullable=True,
+    )
     chunk_index = Column(Integer, default=0, nullable=False)
     title = Column(String(255), nullable=True)
     content = Column(Text, nullable=False)

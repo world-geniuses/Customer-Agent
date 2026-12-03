@@ -168,5 +168,27 @@ class KnowledgeVectorStore:
         finally:
             connection.close()
 
+    def search_global(
+        self,
+        knowledge_type: str,
+        vector: Sequence[float],
+        limit: int,
+    ) -> List[Tuple[int, float]]:
+        """Search one type across all shops (used for global products)."""
+        if not self.available:
+            return []
+        payload = self._serialize(vector)
+        k = max(1, int(limit))
+        connection = self._connect()
+        try:
+            rows = connection.execute(
+                f"SELECT rowid, distance FROM {VECTOR_TABLE} "
+                "WHERE embedding MATCH ? AND k = ? AND knowledge_type = ?",
+                (payload, k, knowledge_type),
+            ).fetchall()
+            return [(int(row[0]), float(row[1])) for row in rows]
+        finally:
+            connection.close()
+
 
 __all__ = ["KnowledgeVectorStore"]

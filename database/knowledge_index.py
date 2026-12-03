@@ -17,7 +17,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from database.knowledge_vector_store import KnowledgeVectorStore
-from database.models import CustomerServiceKnowledge, KnowledgeChunk, ProductKnowledge
+from database.models import (
+    CustomerServiceKnowledge,
+    KnowledgeChunk,
+    Product,
+    ProductKnowledge,
+)
 from utils.logger_loguru import get_logger
 
 logger = get_logger("KnowledgeIndex")
@@ -107,6 +112,19 @@ def chunk_product(product: ProductKnowledge) -> List[str]:
     return _split_long_text(body)
 
 
+def chunk_product_info(product: Product) -> List[str]:
+    """Build chunks from a global product's curated knowledge."""
+    body_parts = [
+        product.name,
+        product.aliases or "",
+        product.category or "",
+        product.tags or "",
+        product.content or "",
+    ]
+    body = "\n".join(part for part in body_parts if part)
+    return _split_long_text(body)
+
+
 class KnowledgeIndexService:
     """Chunk + embed source knowledge into sqlite-vec."""
 
@@ -153,12 +171,14 @@ class KnowledgeIndexService:
         shop_id: int,
         query: str,
         limit_per_type: int = 20,
+        product_ids: Optional[set[int]] = None,
     ) -> Dict[str, List[int]]:
         """Return source ids ordered by best chunk distance, per type.
 
-        Query embedding is done once and reused for products and customer
-        service.  Any provider/vector failure returns an empty mapping so the
-        caller can fall back to FTS.
+        Query embedding is done once and reused for links, customer service
+        and global products.  ``product_ids`` limits product hits to the
+        products bound to the current shop.  Any provider/vector failure
+        returns an empty mapping so the caller can fall back to FTS.
         """
         config = self._embedding_config()
         if not self._enabled():
@@ -184,11 +204,21 @@ class KnowledgeIndexService:
             return {}
 
         result: Dict[str, List[int]] = {}
-        for knowledge_type in ("product", "customer_service"):
+        for knowledge_type in ("product", "customer_service", "product_info"):
+            if knowledge_type == "product_info" and product_ids is None:
+                result[knowledge_type] = []
+                continue
             try:
-                rows = store.search(
-                    shop_id, knowledge_type, query_vector, limit_per_type
-                )
+                if knowledge_type == "product_info":
+                    rows = store.search_global(
+                        knowledge_type,
+                        query_vector,
+                        max(int(limit_per_type) * 5, 50),
+                    )
+                else:
+                    rows = store.search(
+                        shop_id, knowledge_type, query_vector, limit_per_type
+                    )
             except Exception as exc:
                 logger.warning(
                     "vector search failed; falling back to FTS: "
@@ -214,11 +244,18 @@ class KnowledgeIndexService:
                 current = best.get(chunk.knowledge_id)
                 if current is None or distance < current:
                     best[chunk.knowledge_id] = distance
+            if knowledge_type == "product_info":
+                allowed = {int(value) for value in product_ids or set()}
+                best = {
+                    source_id: distance
+                    for source_id, distance in best.items()
+                    if source_id in allowed
+                }
             result[knowledge_type] = [
                 source_id
                 for source_id, _ in sorted(
                     best.items(), key=lambda item: item[1]
-                )
+                )[: int(limit_per_type)]
             ]
         return result
 
@@ -262,12 +299,24 @@ class KnowledgeIndexService:
             return
         self._executor.submit(self._guard, self.index_product, product_id)
 
+    def submit_product_info(self, product_id: int) -> None:
+        if not self._enabled():
+            return
+        self._executor.submit(
+            self._guard, self.index_product_info, product_id
+        )
+
     def submit_delete_customer_service(self, cs_id: int) -> None:
         # Deletion must clean derived data even if embedding is currently off.
         self._executor.submit(self._guard, self.delete_customer_service, cs_id)
 
     def submit_delete_product(self, product_id: int) -> None:
         self._executor.submit(self._guard, self.delete_product, product_id)
+
+    def submit_delete_product_info(self, product_id: int) -> None:
+        self._executor.submit(
+            self._guard, self.delete_product_info, product_id
+        )
 
     def submit_rebuild_shop(self, shop_id: int) -> None:
         if not self._enabled():
@@ -311,7 +360,7 @@ class KnowledgeIndexService:
         *,
         knowledge_type: str,
         knowledge_id: int,
-        shop_id: int,
+        shop_id: Optional[int],
         title: str,
         chunk_texts: List[str],
         tags: Optional[str],
@@ -338,7 +387,7 @@ class KnowledgeIndexService:
                 KnowledgeChunk(
                     knowledge_type=knowledge_type,
                     knowledge_id=int(knowledge_id),
-                    shop_id=int(shop_id),
+                    shop_id=int(shop_id) if shop_id is not None else None,
                     chunk_index=index,
                     title=title,
                     content=text,
@@ -359,7 +408,7 @@ class KnowledgeIndexService:
                 {
                     "id": chunk.id,
                     "content": chunk.content,
-                    "shop_id": chunk.shop_id,
+                    "shop_id": chunk.shop_id or 0,
                     "knowledge_type": chunk.knowledge_type,
                 }
                 for chunk in chunks
@@ -478,6 +527,29 @@ class KnowledgeIndexService:
                     store=store,
                 )
 
+    def index_product_info(self, product_id: int, client=None) -> bool:
+        with self._lock:
+            config = self._embedding_config()
+            store = self._vector_store_for_config(config)
+            if store is None or not store.available:
+                return False
+            client = client or self._client(config)
+            with self._session_factory() as session:
+                source = session.get(Product, int(product_id))
+                if source is None:
+                    return False
+                return self._index_source(
+                    knowledge_type="product_info",
+                    knowledge_id=source.id,
+                    shop_id=None,
+                    title=source.name,
+                    chunk_texts=chunk_product_info(source),
+                    tags=source.tags,
+                    enabled=bool(source.enabled),
+                    client=client,
+                    store=store,
+                )
+
     def delete_customer_service(self, cs_id: int) -> None:
         with self._lock:
             with self._session_factory() as session:
@@ -490,6 +562,14 @@ class KnowledgeIndexService:
         with self._lock:
             with self._session_factory() as session:
                 ids = self._delete_chunks(session, "product", product_id)
+                session.commit()
+            if ids and self._vector_store is not None:
+                self._vector_store.delete_chunks(ids)
+
+    def delete_product_info(self, product_id: int) -> None:
+        with self._lock:
+            with self._session_factory() as session:
+                ids = self._delete_chunks(session, "product_info", product_id)
                 session.commit()
             if ids and self._vector_store is not None:
                 self._vector_store.delete_chunks(ids)
@@ -558,10 +638,16 @@ class KnowledgeIndexService:
                 row[0]
                 for row in session.execute(select(ProductKnowledge.id)).fetchall()
             ]
+            product_info_ids = [
+                row[0]
+                for row in session.execute(select(Product.id)).fetchall()
+            ]
         for cs_id in cs_ids:
             self.index_customer_service(cs_id)
         for product_id in product_ids:
             self.index_product(product_id)
+        for product_id in product_info_ids:
+            self.index_product_info(product_id)
 
     def status_counts(self) -> Dict[str, int]:
         with self._session_factory() as session:
@@ -579,4 +665,5 @@ __all__ = [
     "KnowledgeIndexService",
     "chunk_customer_service",
     "chunk_product",
+    "chunk_product_info",
 ]

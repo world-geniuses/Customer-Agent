@@ -19,13 +19,21 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
-from database.models import CustomerServiceKnowledge, ProductKnowledge
+from database.models import CustomerServiceKnowledge, Product, ProductKnowledge
 from utils.logger_loguru import get_logger
 
 logger = get_logger("KnowledgeFTS")
 
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
 MAX_QUERY_TERMS = 12
+
+# 知识类型 -> FTS kind 列里的单值 token。产品知识（product_info）全局共享，
+# 用 shop_id=0 写入，作用域查询不会命中；商品链接沿用历史类型名 product。
+_KIND_TOKENS = {
+    "product": "link",
+    "product_info": "product",
+    "customer_service": "customer",
+}
 
 # 口语里的高频虚词/疑问词：保留会让 OR 召回命中几乎全部文档，
 # 既拖慢 BM25 排序，也把真正相关的文档淹没。
@@ -127,6 +135,10 @@ class KnowledgeFTS:
     # Index writes
     # ------------------------------------------------------------------
     @staticmethod
+    def _kind_token(knowledge_type: str) -> str:
+        return _KIND_TOKENS.get(knowledge_type, "customer")
+
+    @staticmethod
     def _insert(
         session: Session,
         *,
@@ -148,7 +160,7 @@ class KnowledgeFTS:
                 "title": KnowledgeFTS._tokenize(title),
                 "content": KnowledgeFTS._tokenize(content),
                 "tags": KnowledgeFTS._tokenize(tags),
-                "kind_token": "product" if knowledge_type == "product" else "customer",
+                "kind_token": KnowledgeFTS._kind_token(knowledge_type),
                 "kind": knowledge_type,
                 "kid": int(knowledge_id),
                 "shop": int(shop_id),
@@ -208,6 +220,38 @@ class KnowledgeFTS:
         except Exception as exc:
             self._log_failure("写入(product)", exc)
 
+    def index_product_info(
+        self,
+        product_id: int,
+        name: str,
+        content: str | None,
+        aliases: str | None,
+        tags: str | None,
+        enabled: bool,
+    ) -> None:
+        """Index a global product row.  shop_id=0 keeps it out of shop scans."""
+        if not self.available:
+            return
+        indexed_content = "\n".join(
+            part for part in (content, aliases) if part
+        )
+        try:
+            with self._session_factory() as session:
+                self._delete(session, "product_info", product_id)
+                self._insert(
+                    session,
+                    knowledge_type="product_info",
+                    knowledge_id=product_id,
+                    shop_id=0,
+                    title=name,
+                    content=indexed_content,
+                    tags=tags,
+                    enabled=enabled,
+                )
+                session.commit()
+        except Exception as exc:
+            self._log_failure("写入(product_info)", exc)
+
     def index_customer_service(
         self,
         cs_id: int,
@@ -250,6 +294,16 @@ class KnowledgeFTS:
                 session.commit()
         except Exception as exc:
             self._log_failure("删除(product)", exc)
+
+    def delete_product_info(self, product_id: int) -> None:
+        if not self.available:
+            return
+        try:
+            with self._session_factory() as session:
+                self._delete(session, "product_info", product_id)
+                session.commit()
+        except Exception as exc:
+            self._log_failure("删除(product_info)", exc)
 
     def delete_customer_service(self, cs_id: int) -> None:
         if not self.available:
@@ -310,6 +364,21 @@ class KnowledgeFTS:
                     ),
                     tags=cs.tags,
                     enabled=bool(cs.enabled),
+                )
+            for product in session.query(Product).all():
+                self._insert(
+                    session,
+                    knowledge_type="product_info",
+                    knowledge_id=product.id,
+                    shop_id=0,
+                    title=product.name,
+                    content="\n".join(
+                        part
+                        for part in (product.content, product.aliases)
+                        if part
+                    ),
+                    tags=product.tags,
+                    enabled=bool(product.enabled),
                 )
             session.commit()
         logger.info("知识库 FTS5 全量索引重建完成")
@@ -374,8 +443,9 @@ class KnowledgeFTS:
                     text("SELECT COUNT(*) FROM knowledge_fts")
                 ).scalar() or 0)
                 product_count = session.query(ProductKnowledge).count()
+                info_count = session.query(Product).count()
                 cs_count = session.query(CustomerServiceKnowledge).count()
-            if fts_count != product_count + cs_count:
+            if fts_count != product_count + info_count + cs_count:
                 self._rebuild_all()
         except Exception as exc:
             self._checked = False
@@ -391,7 +461,7 @@ class KnowledgeFTS:
         limit: int,
         knowledge_type: str,
     ) -> list[int] | None:
-        kind_token = "product" if knowledge_type == "product" else "customer"
+        kind_token = self._kind_token(knowledge_type)
         match = f"kind:{kind_token} AND ({match})"
         sql = (
             "SELECT knowledge_id FROM knowledge_fts "
@@ -451,6 +521,79 @@ class KnowledgeFTS:
         return self._run_match(
             shop_id, " OR ".join(quoted), limit, knowledge_type
         )
+
+    def _run_global_match(
+        self,
+        match: str,
+        limit: int,
+        knowledge_type: str,
+    ) -> list[int] | None:
+        match = f"kind:{self._kind_token(knowledge_type)} AND ({match})"
+        sql = (
+            "SELECT knowledge_id FROM knowledge_fts "
+            "WHERE knowledge_fts MATCH :match "
+            "AND knowledge_type=:kind AND enabled=1 "
+            "ORDER BY bm25(knowledge_fts, 5.0, 1.0, 2.0, 0.0) "
+            "LIMIT :limit"
+        )
+        try:
+            with self._session_factory() as session:
+                return [
+                    int(row[0])
+                    for row in session.execute(
+                        text(sql),
+                        {
+                            "match": match,
+                            "kind": knowledge_type,
+                            "limit": int(limit),
+                        },
+                    ).fetchall()
+                ]
+        except Exception as exc:
+            self._log_failure("查询(global)", exc)
+            return None
+
+    def search_global(
+        self,
+        query: str,
+        limit: int,
+        knowledge_type: str = "product_info",
+        allowed_ids: set[int] | None = None,
+    ) -> list[int] | None:
+        """Search a global type (product knowledge), optionally by id allowlist.
+
+        Products are not shop-scoped; callers pass the ids bound to the current
+        shop.  The allowlist is applied after ranking, so the fetch size is
+        widened to avoid returning fewer than ``limit`` rows.
+        """
+        if not self.available:
+            return None
+        terms = self._query_terms(query)
+        if not terms:
+            return None
+        if allowed_ids is not None and not allowed_ids:
+            return []
+
+        quoted = [
+            f'"{term.replace(chr(34), chr(34) * 2)}"' for term in terms
+        ]
+        fetch_limit = int(limit)
+        if allowed_ids is not None:
+            fetch_limit = max(int(limit) * 10, 50)
+
+        ids = self._run_global_match(
+            " AND ".join(quoted), fetch_limit, knowledge_type
+        )
+        if not ids and len(terms) > 1:
+            ids = self._run_global_match(
+                " OR ".join(quoted), fetch_limit, knowledge_type
+            )
+        if ids is None:
+            return None
+        if allowed_ids is not None:
+            allowed = {int(value) for value in allowed_ids}
+            ids = [item for item in ids if item in allowed]
+        return ids[: int(limit)]
 
 
 __all__ = ["KnowledgeFTS"]
