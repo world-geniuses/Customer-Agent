@@ -25,6 +25,7 @@ from utils.platform_runtime import (
     find_local_browser,
     kill_process_tree,
     new_session_kwargs,
+    sandbox_args,
 )
 from utils.runtime_path import get_data_path
 
@@ -152,17 +153,22 @@ class DouyinProductSource:
             )
             return 0
 
+    def _browser_args(self, port: int) -> List[str]:
+        """Launch args for the merchant product browser."""
+        return [
+            str(self.browser_path),
+            f"--remote-debugging-port={port}",
+            f"--user-data-dir={self.profile_dir}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            *sandbox_args(str(self.browser_path)),
+            "about:blank",
+        ]
+
     def _fetch_product_payload(self, page: int, size: int) -> Dict[str, Any]:
         port = self._free_port()
         process = subprocess.Popen(
-            [
-                str(self.browser_path),
-                f"--remote-debugging-port={port}",
-                f"--user-data-dir={self.profile_dir}",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "about:blank",
-            ],
+            self._browser_args(port),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             **new_session_kwargs(),
