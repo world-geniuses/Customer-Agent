@@ -24,8 +24,17 @@ from utils.logger_loguru import get_logger
 
 logger = get_logger("KnowledgeFTS")
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
 MAX_QUERY_TERMS = 12
+
+# 口语里的高频虚词/疑问词：保留会让 OR 召回命中几乎全部文档，
+# 既拖慢 BM25 排序，也把真正相关的文档淹没。
+_QUERY_STOPWORDS = frozenset({
+    "这个", "那个", "哪个", "什么", "怎么", "怎样", "如何",
+    "可以", "能否", "是否", "请问", "一下", "帮我", "想要",
+    "需要", "我们", "你们", "他们", "以及", "还是", "就是",
+    "这样", "那样", "的话",
+})
 
 
 def _is_content_token(token: str) -> bool:
@@ -61,7 +70,7 @@ class KnowledgeFTS:
                     connection.execute(text("DROP TABLE IF EXISTS knowledge_fts"))
                     connection.execute(text(
                         "CREATE VIRTUAL TABLE knowledge_fts USING fts5("
-                        "title, content, tags, "
+                        "title, content, tags, kind, "
                         "knowledge_type UNINDEXED, "
                         "knowledge_id UNINDEXED, "
                         "shop_id UNINDEXED, "
@@ -104,6 +113,8 @@ class KnowledgeFTS:
             token = token.strip()
             if len(token) < 2 or not _is_content_token(token):
                 continue
+            if token in _QUERY_STOPWORDS:
+                continue
             if token in seen:
                 continue
             seen.add(token)
@@ -130,13 +141,14 @@ class KnowledgeFTS:
         session.execute(
             text(
                 "INSERT INTO knowledge_fts "
-                "(title, content, tags, knowledge_type, knowledge_id, shop_id, enabled) "
-                "VALUES (:title, :content, :tags, :kind, :kid, :shop, :enabled)"
+                "(title, content, tags, kind, knowledge_type, knowledge_id, shop_id, enabled) "
+                "VALUES (:title, :content, :tags, :kind_token, :kind, :kid, :shop, :enabled)"
             ),
             {
                 "title": KnowledgeFTS._tokenize(title),
                 "content": KnowledgeFTS._tokenize(content),
                 "tags": KnowledgeFTS._tokenize(tags),
+                "kind_token": "product" if knowledge_type == "product" else "customer",
                 "kind": knowledge_type,
                 "kid": int(knowledge_id),
                 "shop": int(shop_id),
@@ -363,23 +375,15 @@ class KnowledgeFTS:
     # ------------------------------------------------------------------
     # Search
     # ------------------------------------------------------------------
-    def search(
+    def _run_match(
         self,
         shop_id: int,
-        query: str,
+        match: str,
         limit: int,
         knowledge_type: str,
     ) -> list[int] | None:
-        """Return ranked ids, or None when FTS is unavailable/failed."""
-        if not self.available:
-            return None
-        terms = self._query_terms(query)
-        if not terms:
-            return None
-
-        match = " OR ".join(
-            f'"{term.replace(chr(34), chr(34) * 2)}"' for term in terms
-        )
+        kind_token = "product" if knowledge_type == "product" else "customer"
+        match = f"kind:{kind_token} AND ({match})"
         sql = (
             "SELECT knowledge_id FROM knowledge_fts "
             "WHERE knowledge_fts MATCH :match "
@@ -394,7 +398,7 @@ class KnowledgeFTS:
         if knowledge_type == "customer_service":
             sql += "AND enabled=1 "
         sql += (
-            "ORDER BY bm25(knowledge_fts, 5.0, 1.0, 2.0) "
+            "ORDER BY bm25(knowledge_fts, 5.0, 1.0, 2.0, 0.0) "
             "LIMIT :limit"
         )
         try:
@@ -406,6 +410,38 @@ class KnowledgeFTS:
         except Exception as exc:
             self._log_failure("查询", exc)
             return None
+
+    def search(
+        self,
+        shop_id: int,
+        query: str,
+        limit: int,
+        knowledge_type: str,
+    ) -> list[int] | None:
+        """Return ranked ids, or None when FTS is unavailable/failed.
+
+        Try the precise AND match first: a rare term (order number, product
+        name) keeps the candidate set tiny.  Only relax to OR when AND finds
+        nothing, which preserves natural-language recall without forcing BM25
+        to rank tens of thousands of common-word matches.
+        """
+        if not self.available:
+            return None
+        terms = self._query_terms(query)
+        if not terms:
+            return None
+
+        quoted = [
+            f'"{term.replace(chr(34), chr(34) * 2)}"' for term in terms
+        ]
+        ids = self._run_match(
+            shop_id, " AND ".join(quoted), limit, knowledge_type
+        )
+        if ids or len(terms) == 1:
+            return ids
+        return self._run_match(
+            shop_id, " OR ".join(quoted), limit, knowledge_type
+        )
 
 
 __all__ = ["KnowledgeFTS"]
