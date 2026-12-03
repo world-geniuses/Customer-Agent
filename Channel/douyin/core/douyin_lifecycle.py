@@ -902,6 +902,7 @@ class LifecycleMixin:
                         "conv_id": conv,
                         "msg_id": str(m.get("msg_id") or ""),
                         "text": text,
+                        "media_url": m.get("media_url") or "",
                         "ts": ts,
                         "security_receiver_id": m.get("security_sender_id") or "",
                         "shop_id": m.get("shop_id") or "",

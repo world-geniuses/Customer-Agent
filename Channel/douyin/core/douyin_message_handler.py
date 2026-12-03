@@ -300,6 +300,7 @@ class MessageHandlerMixin:
                     )
                 return
             content = str(event.get("text") or "").strip()
+            media_url = str(event.get("media_url") or "").strip()
             # 商品卡消息没有正文（或只有 "[商品]" 占位），直接丢弃会导致
             # 买家发卡后 AI 完全不回复。这里合成一句可处理的描述。
             event_type = str(event.get("type") or "").lower()
@@ -329,8 +330,8 @@ class MessageHandlerMixin:
                     "nickname": buyer_nick,
                     "from": {"role": "user", "uid": conv_id},
                     "to": {"role": "mall_cs", "uid": ""},
-                    "content": content,
-                    "type": 0,  # DouyinMsgType.TEXT
+                    "content": media_url or content,
+                    "type": 1 if media_url else 0,  # 1=IMAGE, 0=TEXT
                     "time": str(int(event.get("ts") or time.time())),
                 },
             }

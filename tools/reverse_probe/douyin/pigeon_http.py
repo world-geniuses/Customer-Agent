@@ -19,6 +19,7 @@
   msgs = h.pull_messages(since_us)   # 返回买家文本消息列表（含游标）
 """
 import json
+import re
 import time
 import urllib.parse
 import urllib.request
@@ -217,11 +218,35 @@ class PigeonHttp:
                             text = x.decode("utf-8", "replace")
                         except Exception:
                             text = None
+                # 图片/视频消息只有 "[图片]" 占位，真正的媒体地址在报文的其他
+                # length-delimited 字段里。这里扫描出第一个 http(s) 媒体链接。
+                media_url = None
+                candidates = []
+                for f, wt, x, _ in fs:
+                    if wt != 2 or not isinstance(x, bytes) or b"http" not in x:
+                        continue
+                    try:
+                        raw = x.decode("utf-8", "replace")
+                    except Exception:
+                        continue
+                    for match in re.finditer(r"https?://\S+", raw):
+                        url = match.group(0)
+                        if re.search(r"\.(jpe?g|png|webp|gif|bmp)|\.image", url, re.I):
+                            candidates.append(url)
+                # 报文里同时含发送者头像（aweme-avatar），要排除掉
+                for url in candidates:
+                    if "avatar" in url.lower():
+                        continue
+                    media_url = url
+                    break
+                if media_url is None and candidates:
+                    media_url = candidates[0]
                 kv = cls._kvmap(v)
                 out.append({
                     "conv_id": str(conv) if conv else None,
                     "msg_id": kv.get("message_logid", ""),
                     "text": text,
+                    "media_url": media_url,
                     "ts": ts,
                     "type": mtype,
                     # ext 里的语义类型（text / allocated_service /
