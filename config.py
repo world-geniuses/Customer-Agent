@@ -80,6 +80,45 @@ class BusinessHoursConfig(BaseModel):
         except ValueError:
             raise ValueError('时间格式必须为HH:MM，例如08:00')
 
+
+class EmbeddingConfig(BaseModel):
+    """向量模型供应商配置。"""
+
+    provider: str = Field(default="zhipu", description="向量模型供应商")
+    model_name: str = Field(default="embedding-3", description="向量模型名称")
+    api_base: str = Field(
+        default="https://open.bigmodel.cn/api/paas/v4",
+        description="向量接口 Base URL",
+    )
+    api_key: str = Field(default="", description="向量模型 API Key")
+    dimensions: int = Field(default=1024, description="向量维度")
+    enabled: bool = Field(default=False, description="是否启用语义检索")
+    batch_size: int = Field(default=64, description="批量向量化条数")
+
+    @field_validator("provider")
+    @classmethod
+    def validate_provider(cls, v: str) -> str:
+        value = str(v or "").strip().lower()
+        if not value:
+            raise ValueError("向量模型供应商不能为空")
+        return value
+
+    @field_validator("dimensions")
+    @classmethod
+    def validate_dimensions(cls, v: int) -> int:
+        value = int(v)
+        if not 256 <= value <= 2048:
+            raise ValueError("向量维度必须在 256-2048 之间")
+        return value
+
+    @field_validator("batch_size")
+    @classmethod
+    def validate_batch_size(cls, v: int) -> int:
+        value = int(v)
+        if not 1 <= value <= 64:
+            raise ValueError("批量向量化条数必须在 1-64 之间")
+        return value
+
 class PromptConfig(BaseModel):
     """提示词配置模型"""
     instructions: list[str] = Field(default_factory=list, description="指令")
@@ -95,6 +134,10 @@ class ConfigModel(BaseModel):
     llm: LLMConfig = Field(
         default_factory=LLMConfig,
         description="LLM配置"
+    )
+    embedding: EmbeddingConfig = Field(
+        default_factory=EmbeddingConfig,
+        description="向量模型配置"
     )
     prompt: PromptConfig = Field(
         default_factory=PromptConfig,
@@ -120,6 +163,15 @@ config_base = {
         "tool_policy": ToolPolicy.ENABLED.value,
         "capability_confirmation": "",
         "tool_trust_confirmation": "",
+    },
+    "embedding": {
+        "provider": "zhipu",
+        "model_name": "embedding-3",
+        "api_base": "https://open.bigmodel.cn/api/paas/v4",
+        "api_key": "",
+        "dimensions": 1024,
+        "enabled": False,
+        "batch_size": 64,
     },
     "prompt": {
         "instructions": [
@@ -447,25 +499,32 @@ class Config:
     def _protect_secrets(config_data: Dict[str, Any]) -> Dict[str, Any]:
         """Copy config and protect persisted API keys without changing memory."""
         result = copy.deepcopy(config_data)
-        llm = result.get("llm")
-        if isinstance(llm, dict) and "api_key" in llm:
-            llm["api_key"] = protect_secret(llm.get("api_key"))
+        for section_name in ("llm", "embedding"):
+            section = result.get(section_name)
+            if isinstance(section, dict) and "api_key" in section:
+                section["api_key"] = protect_secret(section.get("api_key"))
         return result
 
     @staticmethod
     def _restore_secrets(config_data: Dict[str, Any]) -> Dict[str, Any]:
         """Copy config and decrypt values loaded from disk."""
         result = copy.deepcopy(config_data)
-        llm = result.get("llm")
-        if isinstance(llm, dict) and "api_key" in llm:
-            llm["api_key"] = unprotect_secret(llm.get("api_key"))
+        for section_name in ("llm", "embedding"):
+            section = result.get(section_name)
+            if isinstance(section, dict) and "api_key" in section:
+                section["api_key"] = unprotect_secret(section.get("api_key"))
         return result
 
     @staticmethod
     def _has_plaintext_secrets(config_data: Dict[str, Any]) -> bool:
-        llm = config_data.get("llm") if isinstance(config_data, dict) else None
-        api_key = llm.get("api_key") if isinstance(llm, dict) else None
-        return bool(api_key) and not str(api_key).startswith("dpapi:v1:")
+        if not isinstance(config_data, dict):
+            return False
+        for section_name in ("llm", "embedding"):
+            section = config_data.get(section_name)
+            api_key = section.get("api_key") if isinstance(section, dict) else None
+            if api_key and not str(api_key).startswith("dpapi:v1:"):
+                return True
+        return False
 
     @contextmanager
     def atomic_update(self):

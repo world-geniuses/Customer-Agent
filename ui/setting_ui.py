@@ -2,7 +2,7 @@
 
 import json
 import os
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, pyqtSignal, QThread
 from PyQt6.QtWidgets import (QFrame, QHBoxLayout, QVBoxLayout, QWidget, QLabel,
                             QFormLayout, QGroupBox, QMessageBox)
 from PyQt6.QtGui import QFont
@@ -10,10 +10,15 @@ from qfluentwidgets import (CardWidget, SubtitleLabel, CaptionLabel, BodyLabel,
                            PrimaryPushButton, PushButton, StrongBodyLabel,
                            LineEdit, ComboBox, ScrollArea, FluentIcon as FIF,
                            InfoBar, InfoBarPosition, TextEdit, PasswordLineEdit,
-                           TimePicker)
+                           TimePicker, CheckBox)
 from PyQt6.QtCore import QTime
 from utils.logger_loguru import get_logger
 from config import config, config_base
+from utils.embedding_provider import (
+    DEFAULT_DIMENSIONS,
+    SUPPORTED_DIMENSIONS,
+    test_embedding_connection,
+)
 from utils.llm_provider import (
     CapabilityState,
     ProfileValidationError,
@@ -179,6 +184,182 @@ class LLMConfigCard(CardWidget):
         spec = provider_spec(provider)
         self.api_base_edit.setText(spec.default_api_base)
         self.model_name_edit.setText(self.DEFAULT_MODELS.get(provider, ""))
+
+
+class EmbeddingTestWorker(QThread):
+    """Run a provider connection test without blocking the settings UI."""
+
+    tested = pyqtSignal(object)
+
+    def __init__(self, config_data: dict, parent=None):
+        super().__init__(parent)
+        self._config = dict(config_data)
+
+    def run(self):
+        self.tested.emit(test_embedding_connection(self._config))
+
+
+class EmbeddingConfigCard(CardWidget):
+    """Vector model provider card (Zhipu first)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._test_worker = None
+        self.setupUI()
+
+    def setupUI(self):
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 16, 20, 16)
+        layout.setSpacing(16)
+
+        title_label = StrongBodyLabel("向量模型供应商")
+        title_label.setFont(QFont("Microsoft YaHei", 12, QFont.Weight.Bold))
+        layout.addWidget(title_label)
+
+        form_layout = QFormLayout()
+        form_layout.setSpacing(12)
+        form_layout.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+        form_layout.setFieldGrowthPolicy(
+            QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow
+        )
+        form_layout.setFormAlignment(Qt.AlignmentFlag.AlignLeft)
+
+        self.provider_combo = ComboBox()
+        self._provider_values = ["zhipu"]
+        self.provider_combo.addItem("智谱 / Zhipu")
+        self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
+        form_layout.addRow("供应商:", self.provider_combo)
+
+        self.api_base_edit = LineEdit()
+        self.api_base_edit.setPlaceholderText(
+            "https://open.bigmodel.cn/api/paas/v4"
+        )
+        form_layout.addRow("API Base URL:", self.api_base_edit)
+
+        self.api_key_edit = PasswordLineEdit()
+        self.api_key_edit.setPlaceholderText("输入智谱 API Key")
+        form_layout.addRow("API Key:", self.api_key_edit)
+
+        self.model_name_edit = LineEdit()
+        self.model_name_edit.setPlaceholderText("embedding-3")
+        form_layout.addRow("模型名称:", self.model_name_edit)
+
+        self.dimension_combo = ComboBox()
+        self._dimension_values = [str(value) for value in SUPPORTED_DIMENSIONS]
+        self.dimension_combo.addItems(self._dimension_values)
+        self.dimension_combo.setCurrentText(str(DEFAULT_DIMENSIONS))
+        form_layout.addRow("向量维度:", self.dimension_combo)
+
+        self.enabled_cb = CheckBox("启用语义检索（需要先重建向量索引）")
+        form_layout.addRow("", self.enabled_cb)
+
+        layout.addLayout(form_layout)
+
+        action_row = QHBoxLayout()
+        self.reset_default_btn = PushButton("恢复默认")
+        self.reset_default_btn.clicked.connect(self.reset_to_provider_default)
+        self.test_btn = PushButton("测试连接")
+        self.test_btn.clicked.connect(self._on_test_clicked)
+        action_row.addWidget(self.reset_default_btn)
+        action_row.addWidget(self.test_btn)
+        action_row.addStretch()
+        layout.addLayout(action_row)
+
+        self.status_label = CaptionLabel("")
+        self.status_label.setStyleSheet("color: #666; padding: 4px 0;")
+        layout.addWidget(self.status_label)
+
+        description_label = CaptionLabel(
+            "向量模型独立于 LLM，可单独切换供应商。\n"
+            "当前支持智谱 embedding-3；修改模型或维度后需要重建向量索引。"
+        )
+        description_label.setStyleSheet("color: #666; padding: 8px 0;")
+        layout.addWidget(description_label)
+
+    def getConfig(self) -> dict:
+        dimension_text = self.dimension_combo.currentText().strip()
+        return {
+            "provider": self._provider_values[
+                max(0, self.provider_combo.currentIndex())
+            ],
+            "api_base": self.api_base_edit.text().strip(),
+            "api_key": self.api_key_edit.text().strip(),
+            "model_name": self.model_name_edit.text().strip() or "embedding-3",
+            "dimensions": int(dimension_text or DEFAULT_DIMENSIONS),
+            "enabled": self.enabled_cb.isChecked(),
+            "batch_size": 64,
+        }
+
+    def setConfig(self, config_data: dict):
+        provider = str(config_data.get("provider", "zhipu")).strip().lower()
+        if provider in self._provider_values:
+            self.provider_combo.setCurrentIndex(
+                self._provider_values.index(provider)
+            )
+        self.api_base_edit.setText(config_data.get("api_base", ""))
+        self.api_key_edit.setText(config_data.get("api_key", ""))
+        self.model_name_edit.setText(
+            config_data.get("model_name", "embedding-3")
+        )
+        dimension = str(config_data.get("dimensions", DEFAULT_DIMENSIONS))
+        if dimension not in self._dimension_values:
+            self._dimension_values.append(dimension)
+            self.dimension_combo.addItem(dimension)
+        self.dimension_combo.setCurrentText(dimension)
+        self.enabled_cb.setChecked(bool(config_data.get("enabled", False)))
+        self._on_provider_changed(self.provider_combo.currentIndex())
+
+    def _on_provider_changed(self, index: int) -> None:
+        if index < 0:
+            return
+        self.api_base_edit.setPlaceholderText(
+            "https://open.bigmodel.cn/api/paas/v4"
+        )
+        self.model_name_edit.setPlaceholderText("embedding-3")
+        if not self.api_base_edit.text().strip():
+            self.api_base_edit.setText("https://open.bigmodel.cn/api/paas/v4")
+        if not self.model_name_edit.text().strip():
+            self.model_name_edit.setText("embedding-3")
+        self.status_label.setText("")
+
+    def reset_to_provider_default(self) -> None:
+        self.api_base_edit.setText("https://open.bigmodel.cn/api/paas/v4")
+        self.model_name_edit.setText("embedding-3")
+        self.dimension_combo.setCurrentText(str(DEFAULT_DIMENSIONS))
+        self.status_label.setText("已恢复智谱默认配置，API Key 保持不变")
+
+    def _on_test_clicked(self) -> None:
+        if not self.api_key_edit.text().strip():
+            self.status_label.setText("请先填写 API Key")
+            return
+        if self._test_worker is not None and self._test_worker.isRunning():
+            return
+
+        self.test_btn.setEnabled(False)
+        self.test_btn.setText("测试中...")
+        self.status_label.setText("正在连接智谱向量接口...")
+
+        worker = EmbeddingTestWorker(self.getConfig(), self)
+        worker.tested.connect(self._on_test_finished)
+        worker.finished.connect(worker.deleteLater)
+        worker.finished.connect(self._clear_test_worker)
+        self._test_worker = worker
+        worker.start()
+
+    def _on_test_finished(self, result) -> None:
+        self.test_btn.setEnabled(True)
+        self.test_btn.setText("测试连接")
+        if getattr(result, "success", False):
+            self.status_label.setText(
+                f"{result.message}，耗时 {result.latency_ms:.0f} ms"
+            )
+        else:
+            self.status_label.setText(
+                f"连接失败：{getattr(result, 'message', '未知错误')}"
+            )
+
+    def _clear_test_worker(self) -> None:
+        self._test_worker = None
 
 
 def inspect_llm_draft(config_data: dict) -> dict:
@@ -459,11 +640,13 @@ class SettingUI(QFrame):
 
         # 创建配置卡片
         self.llm_config_card = LLMConfigCard()
+        self.embedding_config_card = EmbeddingConfigCard()
         self.prompt_config_card = PromptConfigCard()
         self.business_hours_card = BusinessHoursCard()
 
         # 添加到布局
         content_layout.addWidget(self.llm_config_card)
+        content_layout.addWidget(self.embedding_config_card)
         content_layout.addWidget(self.prompt_config_card)
         content_layout.addWidget(self.business_hours_card)
         content_layout.addStretch()
@@ -494,6 +677,18 @@ class SettingUI(QFrame):
                     "tool_policy": config.get("llm.tool_policy", "enabled"),
                     "capability_confirmation": config.get("llm.capability_confirmation", ""),
                     "tool_trust_confirmation": config.get("llm.tool_trust_confirmation", ""),
+                },
+                "embedding": {
+                    "provider": config.get("embedding.provider", "zhipu"),
+                    "api_base": config.get(
+                        "embedding.api_base",
+                        "https://open.bigmodel.cn/api/paas/v4",
+                    ),
+                    "api_key": config.get("embedding.api_key", ""),
+                    "model_name": config.get("embedding.model_name", "embedding-3"),
+                    "dimensions": config.get("embedding.dimensions", 1024),
+                    "enabled": config.get("embedding.enabled", False),
+                    "batch_size": config.get("embedding.batch_size", 64),
                 },
                 "prompt": {
                     "instructions": config.get("prompt.instructions", [])
@@ -535,6 +730,15 @@ class SettingUI(QFrame):
                 "capability_confirmation": "",
                 "tool_trust_confirmation": "",
             }),
+            "embedding": config_data.get("embedding", {
+                "provider": "zhipu",
+                "api_base": "https://open.bigmodel.cn/api/paas/v4",
+                "api_key": "",
+                "model_name": "embedding-3",
+                "dimensions": 1024,
+                "enabled": False,
+                "batch_size": 64,
+            }),
             "prompt": config_data.get("prompt", {
                 "instructions": []
             }),
@@ -554,6 +758,7 @@ class SettingUI(QFrame):
 
         # 设置到界面
         self.llm_config_card.setConfig(validated_config["llm"])
+        self.embedding_config_card.setConfig(validated_config["embedding"])
         self.prompt_config_card.setConfig(validated_config["prompt"])
 
         # 处理业务时间配置
@@ -624,12 +829,21 @@ class SettingUI(QFrame):
             llm_config = self._validate_llm_for_save(llm_config)
             if llm_config is None:
                 return
+            embedding_config = self.embedding_config_card.getConfig()
+            if embedding_config["enabled"] and not embedding_config["api_key"]:
+                QMessageBox.warning(
+                    self,
+                    "向量模型配置",
+                    "启用语义检索前，请先填写向量模型 API Key。",
+                )
+                return
             prompt_config = self.prompt_config_card.getConfig()
             business_config = self.business_hours_card.getConfig()
 
             # 合并配置为新的结构
             new_config = {
                 "llm": llm_config,
+                "embedding": embedding_config,
                 "prompt": prompt_config,
                 "business_hours": business_config.get("businessHours", {"start": "08:00", "end": "23:00"}),
                 # 保持与旧配置的兼容性
