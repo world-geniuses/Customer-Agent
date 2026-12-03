@@ -776,6 +776,31 @@ class PigeonTransport:
                 }
                 return True
 
+        # 7) 回声没等到不代表没投递：用 HTTP 时间线确认一次，
+        #    避免「消息已发出但被判失败」导致 AI 回复丢失。
+        try:
+            from tools.reverse_probe.douyin.pigeon_http import PigeonHttp
+            from utils.runtime_path import get_temp_path
+
+            http = PigeonHttp(
+                self.session, str(get_temp_path("dy_usermsg_template.json"))
+            )
+            recent = http.pull_messages(
+                int(time.time() * 1e6) - int(120 * 1e6)
+            )
+            for msg in recent:
+                if (
+                    str(msg.get("conv_id") or "") == str(conv_id)
+                    and str(msg.get("text") or "").strip() == str(text).strip()
+                ):
+                    self.last_send_result = {
+                        "ok": True, "reason": "text_confirmed_via_http",
+                        "conv_id": str(conv_id), "short_id": str(short_id),
+                    }
+                    return True
+        except Exception:
+            pass
+
         self.last_send_result = {
             "ok": False, "reason": "text_no_echo", "conv_id": str(conv_id),
             "short_id": str(short_id),
