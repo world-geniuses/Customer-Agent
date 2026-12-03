@@ -216,9 +216,14 @@ class KnowledgeFTS:
         content: str,
         tags: str | None,
         enabled: bool,
+        *,
+        aliases: str | None = None,
     ) -> None:
         if not self.available:
             return
+        indexed_content = "\n".join(
+            part for part in (content, aliases) if part
+        )
         try:
             with self._session_factory() as session:
                 self._delete(session, "customer_service", cs_id)
@@ -228,7 +233,7 @@ class KnowledgeFTS:
                     knowledge_id=cs_id,
                     shop_id=shop_id,
                     title=title,
-                    content=content,
+                    content=indexed_content,
                     tags=tags,
                     enabled=enabled,
                 )
@@ -300,7 +305,9 @@ class KnowledgeFTS:
                     knowledge_id=cs.id,
                     shop_id=cs.shop_id,
                     title=cs.title,
-                    content=cs.content,
+                    content="\n".join(
+                        part for part in (cs.content, cs.aliases) if part
+                    ),
                     tags=cs.tags,
                     enabled=bool(cs.enabled),
                 )
@@ -346,7 +353,9 @@ class KnowledgeFTS:
                         knowledge_id=cs.id,
                         shop_id=cs.shop_id,
                         title=cs.title,
-                        content=cs.content,
+                        content="\n".join(
+                            part for part in (cs.content, cs.aliases) if part
+                        ),
                         tags=cs.tags,
                         enabled=bool(cs.enabled),
                     )

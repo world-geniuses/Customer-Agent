@@ -17,7 +17,8 @@ from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QStackedWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
     QPushButton, QMessageBox, QDialog, QDialogButtonBox, QInputDialog,
-    QLineEdit, QTextEdit, QCheckBox, QProgressBar, QFrame, QFileDialog
+    QLineEdit, QTextEdit, QCheckBox, QProgressBar, QFrame, QFileDialog,
+    QSpinBox
 )
 from PyQt6.QtCore import Qt, pyqtSignal, QThread
 from qfluentwidgets import (
@@ -26,6 +27,7 @@ from qfluentwidgets import (
     ComboBox,
 )
 
+from config import config
 from core.di_container import container
 from database.knowledge_service import KnowledgeService
 from database.product_sync import ProductSyncService, SyncProgress
@@ -97,6 +99,25 @@ class SyncWorker(QThread):
 
         loop.close()
         self.sync_finished.emit(result.success, result.failed, result.degraded, result.cancelled)
+
+
+class IndexRebuildWorker(QThread):
+    """Rebuild one shop's vector chunks without blocking the UI."""
+
+    finished_ok = pyqtSignal(bool, dict)
+
+    def __init__(self, service: KnowledgeService, shop_id: int, parent=None):
+        super().__init__(parent)
+        self._service = service
+        self._shop_id = shop_id
+
+    def run(self):
+        try:
+            self._service.rebuild_knowledge_index(self._shop_id)
+            self.finished_ok.emit(True, self._service.knowledge_index_status())
+        except Exception:
+            logger.exception("重建向量索引失败")
+            self.finished_ok.emit(False, {})
 
 
 class ProductDetailDialog(QDialog):
@@ -179,6 +200,25 @@ class CsAddEditDialog(QDialog):
         layout.addWidget(self.content_label)
         layout.addWidget(self.content_edit)
 
+        # 相似问法
+        self.aliases_label = QLabel("相似问法 (分号分隔，可选):")
+        self.aliases_edit = QLineEdit()
+        self.aliases_edit.setPlaceholderText("例如：退到哪里；退货寄回地址")
+        if self.existing and self.existing.aliases:
+            self.aliases_edit.setText(self.existing.aliases)
+        layout.addWidget(self.aliases_label)
+        layout.addWidget(self.aliases_edit)
+
+        # 优先级
+        self.priority_label = QLabel("优先级 (默认 0):")
+        self.priority_spin = QSpinBox()
+        self.priority_spin.setRange(0, 1000)
+        self.priority_spin.setValue(
+            self.existing.priority if self.existing and self.existing.priority else 0
+        )
+        layout.addWidget(self.priority_label)
+        layout.addWidget(self.priority_spin)
+
         # 标签 - 预设复选框
         self.tags_label = QLabel("选择标签 (可多选):")
         layout.addWidget(self.tags_label)
@@ -256,6 +296,8 @@ class CsAddEditDialog(QDialog):
             "content": content,
             "tags": tags_str,
             "enabled": enabled,
+            "aliases": self.aliases_edit.text().strip() or None,
+            "priority": self.priority_spin.value(),
         }
 
 
@@ -478,14 +520,22 @@ class KnowledgeUI(QWidget):
         self.template_cs_btn = PushButton("下载模板")
         self.template_cs_btn.clicked.connect(self._on_download_template_clicked)
 
+        self.rebuild_index_btn = PushButton("重建索引")
+        self.rebuild_index_btn.clicked.connect(self._on_rebuild_index_clicked)
+
         toolbar.addWidget(self.add_cs_btn)
         toolbar.addWidget(self.batch_import_btn)
         toolbar.addWidget(self.export_cs_btn)
         toolbar.addWidget(self.template_cs_btn)
+        toolbar.addWidget(self.rebuild_index_btn)
         toolbar.addStretch()
         toolbar.addWidget(self.tag_label)
         toolbar.addWidget(self.tag_combo)
         layout.addLayout(toolbar)
+
+        self.index_status_label = QLabel("")
+        self.index_status_label.setStyleSheet("color: #666;")
+        layout.addWidget(self.index_status_label)
 
         # 客服知识表格
         self.cs_table = TableWidget()
@@ -641,6 +691,17 @@ class KnowledgeUI(QWidget):
                 for col in range(self.cs_table.columnCount()):
                     if self.cs_table.item(row, col):
                         self.cs_table.item(row, col).setForeground(Qt.GlobalColor.gray)
+
+        try:
+            counts = self.knowledge_service.knowledge_index_status()
+            summary = ", ".join(
+                f"{key}={value}" for key, value in sorted(counts.items())
+            )
+            self.index_status_label.setText(
+                f"向量索引: {summary or '暂无数据'}"
+            )
+        except Exception:
+            self.index_status_label.setText("")
 
     def _view_product(self, row: int):
         """查看/编辑产品详情"""
@@ -853,6 +914,41 @@ class KnowledgeUI(QWidget):
             self.product_sync.cancel()
             self.cancel_sync_btn.setEnabled(False)
 
+    def _on_rebuild_index_clicked(self):
+        """Rebuild the vector index for the selected shop."""
+        if self.current_shop_id is None:
+            self._show_message("warning", "请先选择店铺")
+            return
+        if not config.get("embedding.enabled", False) or not config.get("embedding.api_key", ""):
+            self._show_message(
+                "warning",
+                "请先在系统设置中启用向量模型并填写 API Key",
+            )
+            return
+        if getattr(self, "_index_rebuild_worker", None) is not None and self._index_rebuild_worker.isRunning():
+            return
+
+        self.rebuild_index_btn.setEnabled(False)
+        self.rebuild_index_btn.setText("重建中...")
+        self.index_status_label.setText("正在重建向量索引...")
+        worker = IndexRebuildWorker(self.knowledge_service, self.current_shop_id, self)
+        worker.finished_ok.connect(self._on_rebuild_index_finished)
+        worker.finished.connect(worker.deleteLater)
+        self._index_rebuild_worker = worker
+        worker.start()
+
+    def _on_rebuild_index_finished(self, success: bool, counts: dict):
+        self.rebuild_index_btn.setEnabled(True)
+        self.rebuild_index_btn.setText("重建索引")
+        self._index_rebuild_worker = None
+        if success:
+            summary = ", ".join(f"{key}={value}" for key, value in sorted(counts.items()))
+            self.index_status_label.setText(f"索引状态: {summary or '无数据'}")
+            self._show_message("success", "向量索引重建完成")
+        else:
+            self.index_status_label.setText("索引重建失败，请查看日志")
+            self._show_message("error", "向量索引重建失败")
+
     def _on_add_cs_clicked(self):
         """添加客服知识"""
         if self.current_shop_id is None:
@@ -868,6 +964,8 @@ class KnowledgeUI(QWidget):
                 content=data["content"],
                 tags=data["tags"],
                 enabled=data["enabled"],
+                aliases=data.get("aliases"),
+                priority=data.get("priority", 0),
             )
             self._show_message("success", "添加成功")
             self._refresh_cs_table()
@@ -990,6 +1088,8 @@ class KnowledgeUI(QWidget):
                 content=data["content"],
                 tags=data["tags"],
                 enabled=data["enabled"],
+                aliases=data.get("aliases"),
+                priority=data.get("priority", 0),
             )
             if updated:
                 self._show_message("success", "更新成功")

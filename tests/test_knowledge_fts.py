@@ -163,6 +163,12 @@ class KnowledgeFTSTests(unittest.TestCase):
             result["customer_service_knowledge"][0].title, "退货地址"
         )
 
+    def test_rrf_fuses_fts_and_vector_ranks(self):
+        fused = self.knowledge._rrf([1, 2], [2, 3], 3)
+        self.assertEqual(fused[0], 2)
+        self.assertIn(1, fused)
+        self.assertIn(3, fused)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -21,8 +21,15 @@ from database.models import Base, Channel, Shop
 from service import knowledge_io
 
 
-def item(title="标题", content="内容", tags="物流", enabled=True):
-    return SimpleNamespace(title=title, content=content, tags=tags, enabled=enabled)
+def item(title="标题", content="内容", tags="物流", enabled=True, aliases=None, priority=0):
+    return SimpleNamespace(
+        title=title,
+        content=content,
+        tags=tags,
+        enabled=enabled,
+        aliases=aliases,
+        priority=priority,
+    )
 
 
 class ParseRowsTests(unittest.TestCase):
@@ -107,6 +114,26 @@ class ParseRowsTests(unittest.TestCase):
         self.assertIn("另有 50 行", text)
 
 
+class RagMetadataTests(unittest.TestCase):
+    def test_aliases_and_priority_round_trip(self):
+        result = knowledge_io.parse_rows(
+            ["标题", "内容", "标签", "启用", "相似问法", "优先级"],
+            [["退货地址", "请寄回", "售后", "是", "退到哪里；退货地址", "10"]],
+        )
+        self.assertEqual(result.rows[0]["aliases"], "退到哪里；退货地址")
+        self.assertEqual(result.rows[0]["priority"], 10)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "rag.xlsx")
+            knowledge_io.export_workbook(
+                path,
+                [item("退货地址", "请寄回", "售后", True, "退到哪里", 10)],
+            )
+            parsed = knowledge_io.parse_workbook(path)
+            self.assertEqual(parsed.rows[0]["aliases"], "退到哪里")
+            self.assertEqual(parsed.rows[0]["priority"], 10)
+
+
 class WorkbookRoundTripTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -145,7 +172,10 @@ class WorkbookRoundTripTests(unittest.TestCase):
     def test_export_writes_standard_headers(self):
         knowledge_io.export_workbook(self.path, [item()])
         sheet = load_workbook(self.path).active
-        headers = [sheet.cell(row=1, column=i).value for i in range(1, 5)]
+        headers = [
+            sheet.cell(row=1, column=i).value
+            for i in range(1, len(knowledge_io.STANDARD_HEADERS) + 1)
+        ]
         self.assertEqual(tuple(headers), knowledge_io.STANDARD_HEADERS)
 
 

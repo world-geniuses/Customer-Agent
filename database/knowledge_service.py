@@ -4,6 +4,7 @@
 
 提供知识库的CRUD操作和检索功能。
 """
+import hashlib
 from typing import List, Optional, Dict, Any
 from datetime import datetime
 from sqlalchemy import select, update, case, func, and_, or_
@@ -13,6 +14,7 @@ from utils.logger_loguru import get_logger
 from database.models import Base, Channel, ProductKnowledge, CustomerServiceKnowledge, Shop
 from database.db_manager import db_manager
 from database.knowledge_fts import KnowledgeFTS
+from database.knowledge_index import KnowledgeIndexService
 
 logger = get_logger("KnowledgeService")
 
@@ -26,9 +28,46 @@ class KnowledgeService:
         self.session_factory = db_manager.Session
         # 确保知识库相关的表存在
         Base.metadata.create_all(db_manager.engine)
+        self._ensure_customer_service_columns(db_manager.engine)
         # FTS5 索引是可选增强；不可用时检索自动回退 LIKE。
         self._fts = KnowledgeFTS(db_manager.engine)
+        # 向量索引是派生数据；未启用 embedding 时提交会被忽略。
+        self._indexer = KnowledgeIndexService(
+            db_manager.engine, self.session_factory
+        )
         logger.info("KnowledgeService 初始化成功，复用全局数据库连接")
+
+    @staticmethod
+    def _ensure_customer_service_columns(engine) -> None:
+        """Add RAG metadata columns to databases created by older versions."""
+        columns = {
+            "aliases": "TEXT",
+            "priority": "INTEGER NOT NULL DEFAULT 0",
+            "source": "VARCHAR(32) NOT NULL DEFAULT 'manual'",
+            "content_hash": "VARCHAR(64)",
+        }
+        try:
+            with engine.begin() as connection:
+                existing = {
+                    row[1]
+                    for row in connection.exec_driver_sql(
+                        "PRAGMA table_info(customer_service_knowledge)"
+                    ).fetchall()
+                }
+                if not existing:
+                    return
+                for name, ddl in columns.items():
+                    if name not in existing:
+                        connection.exec_driver_sql(
+                            f"ALTER TABLE customer_service_knowledge "
+                            f"ADD COLUMN {name} {ddl}"
+                        )
+                        logger.info(f"知识库字段迁移完成: {name}")
+        except Exception as exc:
+            logger.warning(
+                "知识库字段迁移跳过: "
+                f"error_type={type(exc).__name__}"
+            )
 
     def get_session(self) -> Session:
         """获取数据库会话"""
@@ -46,6 +85,11 @@ class KnowledgeService:
             product.specifications,
         )
 
+    @staticmethod
+    def _customer_service_hash(title: str, content: str, aliases: Optional[str]) -> str:
+        raw = "\n".join((title or "", content or "", aliases or ""))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
     def _index_customer_service(
         self, cs: Optional[CustomerServiceKnowledge]
     ) -> None:
@@ -58,6 +102,7 @@ class KnowledgeService:
             cs.content,
             cs.tags,
             bool(cs.enabled),
+            aliases=cs.aliases,
         )
 
     # ========== 产品知识 ==========
@@ -165,6 +210,7 @@ class KnowledgeService:
             )
             result = session.scalar(stmt)
             self._index_product(result)
+            self._indexer.submit_product(result.id)
             logger.info(f"产品知识保存成功: shop_id={shop_id}, goods_id={goods_id}")
             return result
 
@@ -216,12 +262,13 @@ class KnowledgeService:
                 return False
 
             session.commit()
-            self._index_product(session.scalar(
-                select(ProductKnowledge).where(
-                    ProductKnowledge.shop_id == shop_id,
-                    ProductKnowledge.goods_id == goods_id,
-                )
+            product = session.scalar(select(ProductKnowledge).where(
+                ProductKnowledge.shop_id == shop_id,
+                ProductKnowledge.goods_id == goods_id,
             ))
+            self._index_product(product)
+            if product is not None:
+                self._indexer.submit_product(product.id)
             if extraction_succeeded:
                 logger.info(f"产品提取内容更新成功: shop_id={shop_id}, goods_id={goods_id}")
             else:
@@ -239,6 +286,7 @@ class KnowledgeService:
             session.delete(product)
             session.commit()
             self._fts.delete_product(product_id)
+            self._indexer.submit_delete_product(product_id)
             logger.info(f"产品知识删除成功: id={product_id}")
             return True
 
@@ -250,6 +298,7 @@ class KnowledgeService:
             ).delete()
             session.commit()
             self._fts.delete_shop_type(shop_id, "product")
+            self._indexer.delete_shop_type(shop_id, "product")
             logger.info(f"清空店铺产品知识: shop_id={shop_id}, deleted={count}")
             return count
 
@@ -293,6 +342,10 @@ class KnowledgeService:
         content: str,
         tags: Optional[str] = None,
         enabled: bool = True,
+        *,
+        aliases: Optional[str] = None,
+        priority: int = 0,
+        source: str = "manual",
     ) -> CustomerServiceKnowledge:
         """添加客服知识"""
         with self.get_session() as session:
@@ -301,11 +354,16 @@ class KnowledgeService:
                 title=title,
                 content=content,
                 tags=tags,
+                aliases=aliases,
+                priority=int(priority or 0),
+                source=source or "manual",
+                content_hash=self._customer_service_hash(title, content, aliases),
                 enabled=enabled,
             )
             session.add(cs)
             session.commit()
             self._index_customer_service(cs)
+            self._indexer.submit_customer_service(cs.id)
             logger.info(f"客服知识添加成功: shop_id={shop_id}, title={title}")
             return cs
 
@@ -316,6 +374,10 @@ class KnowledgeService:
         content: Optional[str] = None,
         tags: Optional[str] = None,
         enabled: Optional[bool] = None,
+        *,
+        aliases: Optional[str] = None,
+        priority: Optional[int] = None,
+        source: Optional[str] = None,
     ) -> Optional[CustomerServiceKnowledge]:
         """更新客服知识"""
         with self.get_session() as session:
@@ -330,8 +392,18 @@ class KnowledgeService:
                 cs.tags = tags
             if enabled is not None:
                 cs.enabled = enabled
+            if aliases is not None:
+                cs.aliases = aliases
+            if priority is not None:
+                cs.priority = int(priority)
+            if source is not None:
+                cs.source = source
+            cs.content_hash = self._customer_service_hash(
+                cs.title, cs.content, cs.aliases
+            )
             session.commit()
             self._index_customer_service(cs)
+            self._indexer.submit_customer_service(cs.id)
             logger.info(f"客服知识更新成功: id={cs_id}")
             return cs
 
@@ -344,6 +416,7 @@ class KnowledgeService:
             session.delete(cs)
             session.commit()
             self._fts.delete_customer_service(cs_id)
+            self._indexer.submit_delete_customer_service(cs_id)
             logger.info(f"客服知识删除成功: id={cs_id}")
             return True
 
@@ -390,6 +463,12 @@ class KnowledgeService:
                     title=title,
                     content=content,
                     tags=tags,
+                    aliases=row.get("aliases"),
+                    priority=int(row.get("priority") or 0),
+                    source=str(row.get("source") or "import"),
+                    content_hash=self._customer_service_hash(
+                        title, content, row.get("aliases")
+                    ),
                     # 导入文件可以显式停用某条话术；缺省仍按启用处理。
                     enabled=bool(row.get("enabled", True)),
                 )
@@ -398,6 +477,7 @@ class KnowledgeService:
 
             session.commit()
         self._fts.rebuild_shop(shop_id)
+        self._indexer.submit_rebuild_shop(shop_id)
         logger.info(f"批量导入客服知识: shop_id={shop_id}, success={success}, skipped={skipped}")
         return success, skipped
 
@@ -429,6 +509,17 @@ class KnowledgeService:
 
     # ========== 检索 ==========
 
+    def rebuild_knowledge_index(self, shop_id: Optional[int] = None) -> None:
+        """Rebuild vector chunks/embeddings for one shop or all knowledge."""
+        if shop_id is None:
+            self._indexer.rebuild_all()
+        else:
+            self._indexer.rebuild_shop(shop_id)
+
+    def knowledge_index_status(self) -> Dict[str, int]:
+        """Return chunk counts by status (pending/indexing/indexed/failed)."""
+        return self._indexer.status_counts()
+
     def _resolve_shop_id(
         self,
         shop_id: int,
@@ -456,6 +547,25 @@ class KnowledgeService:
             # autoincrement key: numeric collisions could cross shop scopes.
             logger.warning(f"未找到店铺: shop_id={shop_id}")
             return None
+
+    @staticmethod
+    def _rrf(
+        fts_ids: Optional[List[int]],
+        vector_ids: Optional[List[int]],
+        limit: int,
+    ) -> List[int]:
+        """Reciprocal rank fusion at the source-knowledge level."""
+        scores: Dict[int, float] = {}
+        for rank, item_id in enumerate(fts_ids or []):
+            scores[item_id] = scores.get(item_id, 0.0) + 1.0 / (60 + rank + 1)
+        for rank, item_id in enumerate(vector_ids or []):
+            scores[item_id] = scores.get(item_id, 0.0) + 1.0 / (60 + rank + 1)
+        return [
+            item_id
+            for item_id, _ in sorted(
+                scores.items(), key=lambda item: item[1], reverse=True
+            )[:limit]
+        ]
 
     @staticmethod
     def _products_by_ids(
@@ -527,6 +637,7 @@ class KnowledgeService:
                     or_(
                         CustomerServiceKnowledge.title.contains(word),
                         CustomerServiceKnowledge.content.contains(word),
+                        CustomerServiceKnowledge.aliases.contains(word),
                     )
                 )
         stmt = (
@@ -550,8 +661,8 @@ class KnowledgeService:
 
         策略：
         - goods_id 非空：按商品 ID 精确查产品知识；
-        - query 非空：优先 FTS5 + BM25（jieba 预分词，查询词 OR 召回），
-          FTS 不可用或该类型无命中时回退旧的 LIKE AND；
+        - query 非空：FTS5 + BM25 为主；启用 embedding 时用 RRF 融合向量召回；
+          FTS/向量不可用或无命中时回退旧的 LIKE AND；
         - query 为空：返回该店铺最新的产品和客服知识。
 
         Args:
@@ -593,13 +704,27 @@ class KnowledgeService:
                     cs_ids = self._fts.search(
                         db_shop_id, query, limit, "customer_service"
                     )
+                    # 语义召回是可选的：没有向量索引、未启用 embedding 或
+                    # 供应商失败时，search_vectors 返回空映射，保持 FTS 结果。
+                    if self._indexer.is_enabled():
+                        vector_ids = self._indexer.search_vectors(
+                            db_shop_id, query, max(limit * 3, 20)
+                        )
+                        product_ids = self._rrf(
+                            product_ids, vector_ids.get("product"), limit
+                        )
+                        cs_ids = self._rrf(
+                            cs_ids,
+                            vector_ids.get("customer_service"),
+                            limit,
+                        )
                     products = self._products_by_ids(
                         session, product_ids or []
                     )
                     cs_list = self._customer_service_by_ids(
                         session, cs_ids or []
                     )
-                    # FTS 没命中时保留旧 LIKE 结果，避免分词差异造成硬回退。
+                    # FTS/向量都没命中时保留旧 LIKE 结果，避免分词差异造成硬回退。
                     result["product_knowledge"] = products or self._search_products_like(
                         session, db_shop_id, query, limit
                     )
