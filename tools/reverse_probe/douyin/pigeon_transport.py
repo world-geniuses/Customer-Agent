@@ -759,6 +759,23 @@ class PigeonTransport:
                 }
                 return True
 
+        # 6) 仍无回声：刷新会话上下文（talk_id 可能已轮换）后再试一次
+        try:
+            self._refresh_conv_context(conv_id)
+            refreshed = str(self.conv_state.get(str(conv_id), {}).get("talk_id") or "")
+        except Exception:
+            refreshed = ""
+        if refreshed and refreshed != talk_id:
+            await asyncio.sleep(0.2)
+            error = await send_start_and_text(int(refreshed))
+            if not error and await self._wait_text_echo(text, 5.0):
+                state["talk_id"] = refreshed
+                self.last_send_result = {
+                    "ok": True, "reason": "text_echo_confirmed_refreshed_talk",
+                    "conv_id": str(conv_id), "short_id": refreshed,
+                }
+                return True
+
         self.last_send_result = {
             "ok": False, "reason": "text_no_echo", "conv_id": str(conv_id),
             "short_id": str(short_id),
