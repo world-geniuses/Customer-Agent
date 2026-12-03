@@ -24,6 +24,7 @@ from Agent.CustomerAgent.tools import (
     move_conversation,                 # noqa: F401  — 注册 transfer_conversation 工具
     get_product_list,                 # noqa: F401  — 注册 get_shop_products 工具
     get_product_knowledge,             # noqa: F401  — 注册 get_product_knowledge 工具
+    search_product_knowledge,          # noqa: F401  — 注册 search_product_knowledge 工具
     search_customer_service_knowledge,  # noqa: F401  — 注册 search_customer_service_knowledge 工具
 )
 from bridge.context import (
