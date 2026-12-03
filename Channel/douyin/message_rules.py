@@ -155,8 +155,13 @@ def resolve_http_origin(message: Optional[Dict[str, str]]) -> Origin:
     role = str(message.get("sender_role") or "").strip()
 
     if biz_role == BIZ_ROLE_BUYER:
-        # role=1 是「客服XX接入」这类系统提示，不是买家发言。
+        # role=1 通常是「客服XX接入」这类系统提示；但买家发商品卡/订单卡/图片
+        # 时同样是 role=1，正文是 "[商品]" / "[订单]" / "[图片]" 占位符。
+        # 用内容区分：占位符算买家消息，其余仍按系统提示过滤。
         if role == "1":
+            text = str(message.get("text") or "").strip()
+            if text.startswith("[") and text.endswith("]"):
+                return Origin.CUSTOMER
             return Origin.SYSTEM
         return Origin.CUSTOMER
     if biz_role in {BIZ_ROLE_MERCHANT, BIZ_ROLE_SHOP}:

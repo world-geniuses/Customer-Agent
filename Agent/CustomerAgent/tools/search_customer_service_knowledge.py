@@ -4,7 +4,7 @@
 
 根据关键词和店铺ID搜索客服知识。
 """
-from typing import Optional
+from typing import Optional, Union
 from pydantic import BaseModel, Field
 from Agent.CustomerAgent.custom.tool_decorator import agent_tool
 
@@ -20,7 +20,7 @@ def _get_knowledge_service() -> KnowledgeService:
 class SearchCustomerServiceKnowledgeParams(BaseModel):
     """搜索客服知识参数"""
     query: str = Field(..., description="搜索关键词（必须提供）")
-    shop_id: int = Field(..., description="店铺ID（必须提供）")
+    shop_id: Union[str, int] = Field(..., description="店铺ID（必须提供）")
 
 
 @agent_tool(

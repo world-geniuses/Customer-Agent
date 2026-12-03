@@ -245,7 +245,7 @@ class MessageBuilder:
             "recipient_nick": recipient_nick,
         }
 
-    def fetch_product_list_text(self, shop_id: Any, user_id: Any) -> str:
+    def fetch_product_list_text(self, shop_id: Any, user_id: Any, channel_type: Any = None) -> str:
         """同步获取商品列表文本。
 
         含拼多多 HTTP 调用，应由调用方放在工作线程中执行
@@ -255,7 +255,9 @@ class MessageBuilder:
             return ""
 
         try:
-            params = GetShopProductsParams(shop_id=shop_id, user_id=user_id)
+            params = GetShopProductsParams(
+                shop_id=shop_id, user_id=user_id, channel_type=channel_type
+            )
             product_list_text = get_shop_products(params)
             # 添加说明：仅展示第一页商品
             product_list_text += "\n注：以上仅展示第一页商品，如果用户需要查看更多商品，请调用 get_shop_products 工具获取更多。"

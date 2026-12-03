@@ -839,6 +839,13 @@ class LifecycleMixin:
                     text = str(m.get("text") or "").strip()
                     if not conv or not text:
                         continue
+                    # 卡片/图片类消息只有占位符，补成可理解的描述，AI 才会回复
+                    if text == "[商品]":
+                        text = "[商品卡] 买家发来一张商品卡，请询问他想了解的商品或引导查看商品详情"
+                    elif text == "[订单]":
+                        text = "[订单卡] 买家发来一张订单卡，可调用 query_order_status 查询订单状态"
+                    elif text in ("[图片]", "[视频]"):
+                        text = f"{text} 买家发来一条{text[1:-1]}消息，请按内容回复"
                     # 商家侧同样要按「会话 + 时间戳 + 正文」去重。游标每轮回退
                     # 5 秒，同一条人工回复会被反复读到；不去重就会每 0.4 秒
                     # 重新标记一次转人工，日志刷屏且掩盖真正的新消息。
@@ -868,6 +875,13 @@ class LifecycleMixin:
                     text = str(m.get("text") or "").strip()
                     if not conv or not text:
                         continue
+                    # 卡片/图片类消息只有占位符，补成可理解的描述，AI 才会回复
+                    if text == "[商品]":
+                        text = "[商品卡] 买家发来一张商品卡，请询问他想了解的商品或引导查看商品详情"
+                    elif text == "[订单]":
+                        text = "[订单卡] 买家发来一张订单卡，可调用 query_order_status 查询订单状态"
+                    elif text in ("[图片]", "[视频]"):
+                        text = f"{text} 买家发来一条{text[1:-1]}消息，请按内容回复"
                     # 回填发送所需上下文：买家 ID / 店铺 ID / 当前子会话 ID。
                     # v3 的消息条目自带这三个字段，不需要再额外请求。
                     self._fill_conv_state(transport, m)
