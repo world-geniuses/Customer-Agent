@@ -218,6 +218,7 @@ class FeigeBridge:
     def _worker(self, headless):
         try:
             from playwright.sync_api import sync_playwright
+            from utils.platform_runtime import sandbox_args
 
             edge = _find_edge()
             self.log.info("启动飞鸽桥浏览器: %s", edge)
@@ -226,7 +227,11 @@ class FeigeBridge:
                     FEIGE_PROFILE,
                     executable_path=edge,
                     headless=headless,
-                    args=["--disable-blink-features=AutomationControlled", "--disable-notifications"],
+                    args=[
+                        "--disable-blink-features=AutomationControlled",
+                        "--disable-notifications",
+                        *sandbox_args(edge),
+                    ],
                 )
                 self._ctx = ctx
                 page = ctx.pages[0] if ctx.pages else ctx.new_page()

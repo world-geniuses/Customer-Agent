@@ -13,6 +13,7 @@ from utils.platform_runtime import (
     find_local_browser,
     kill_process_tree,
     new_session_kwargs,
+    sandbox_args,
 )
 
 # 设置 Playwright 浏览器路径（项目内 .browsers 优先，否则用平台缓存目录）
@@ -180,7 +181,7 @@ class PDDLogin():
                     user_data_dir,
                     executable_path=exe_path,
                     headless=headless,
-                    args=self._LAUNCH_ARGS,
+                    args=self._LAUNCH_ARGS + sandbox_args(exe_path),
                 )
             except Exception as e:
                 attempts.append(f"{channel}({exe_path}): error_type={type(e).__name__}")
@@ -247,6 +248,7 @@ class PDDLogin():
             "--no-first-run", "--no-default-browser-check",
             "--disable-blink-features=AutomationControlled",
             "--disable-notifications",
+            *sandbox_args(exe_path),
         ]
         if headless:
             args.append("--headless=new")

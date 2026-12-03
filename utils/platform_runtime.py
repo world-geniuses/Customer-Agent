@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import os
 import signal
+import stat
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, Iterable, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 
 def is_windows() -> bool:
@@ -109,12 +110,17 @@ def _macos_browser_paths() -> Dict[str, list[Path]]:
 
 
 def _linux_browser_paths() -> Dict[str, list[Path]]:
+    home = Path.home()
     return {
         "chrome": [
             Path("/usr/bin/google-chrome"),
             Path("/usr/bin/google-chrome-stable"),
+            # 系统 Chromium 排在用户级安装之前，保持商品同步原有行为。
             Path("/usr/bin/chromium"),
             Path("/usr/bin/chromium-browser"),
+            # 用户级安装（非 root 解包 Chrome deb）的常见位置
+            home / ".local/bin/google-chrome",
+            home / ".local/opt/google-chrome/opt/google/chrome/google-chrome",
         ],
         "msedge": [
             Path("/usr/bin/microsoft-edge"),
@@ -142,6 +148,60 @@ def find_local_browser(
             if path.is_file():
                 return str(path), channel
     return None, None
+
+
+def _sandbox_helper_usable(executable: str) -> bool:
+    """True when chrome-sandbox is root-owned and has the setuid bit."""
+    helper = Path(executable).resolve().parent / "chrome-sandbox"
+    try:
+        info = helper.stat()
+    except OSError:
+        return False
+    return info.st_uid == 0 and bool(info.st_mode & stat.S_ISUID)
+
+
+def _proc_flag(path: str) -> Optional[bool]:
+    try:
+        raw = Path(path).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if raw not in {"0", "1"}:
+        return None
+    return raw == "1"
+
+
+def _userns_sandbox_restricted() -> bool:
+    """Whether the kernel/AppArmor blocks unprivileged user namespaces.
+
+    Chrome falls back to a user-namespace sandbox when the setuid helper is
+    missing.  Disabling the sandbox is only necessary when both are blocked.
+    """
+    apparmor = _proc_flag(
+        "/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
+    )
+    if apparmor is not None:
+        return apparmor
+    clone = _proc_flag("/proc/sys/kernel/unprivileged_userns_clone")
+    if clone is not None:
+        return not clone
+    return False
+
+
+def sandbox_args(executable: Optional[str]) -> List[str]:
+    """Extra flags needed when a browser cannot use any kernel sandbox.
+
+    Ubuntu 23.10+ 用 AppArmor 限制了非特权 user namespace，Chrome 只能依赖
+    root 拥有的 setuid chrome-sandbox helper。用户级安装拿不到这个 helper，
+    此时才需要显式 --no-sandbox；如果 user namespace sandbox 仍可用，则保持
+    原有沙箱强度。
+    """
+    if not sys.platform.startswith("linux") or not executable:
+        return []
+    if _sandbox_helper_usable(executable):
+        return []
+    if not _userns_sandbox_restricted():
+        return []
+    return ["--no-sandbox"]
 
 
 def new_session_kwargs() -> Dict[str, object]:
@@ -206,4 +266,5 @@ __all__ = [
     "local_browser_candidates",
     "new_session_kwargs",
     "playwright_browsers_dir",
+    "sandbox_args",
 ]
