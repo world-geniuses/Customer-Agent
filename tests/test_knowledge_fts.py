@@ -151,6 +151,18 @@ class KnowledgeFTSTests(unittest.TestCase):
         )
         self.assertEqual(deleted["customer_service_knowledge"], [])
 
+    def test_like_fallback_when_fts_is_unavailable(self):
+        self._add_cs("退货地址", "请寄回售后地址")
+        self.knowledge._fts.available = False
+
+        result = self.knowledge.search_knowledge(
+            shop_id="shop-1", query="退货地址"
+        )
+
+        self.assertEqual(
+            result["customer_service_knowledge"][0].title, "退货地址"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
