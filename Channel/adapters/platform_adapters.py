@@ -36,6 +36,14 @@ class PlatformAdapter:
     client_shim: bool = False
     input_selector: str = ""
     send_key: str = "Enter"
+    message_left: str = ""
+    message_right: str = ""
+    message_image: str = ""
+    message_card: str = ""
+    product_card: str = ""
+    send_button: str = ""
+    forward_api: str = ""
+    raw: Dict[str, object] = field(default_factory=dict)
     # 消息解析（逆向自闪回：卡片/订单/图片在聊天区的识别规则）
     image_selector: str = "img"
     card_selector: str = '[class*="card"], [class*="Card"]'
@@ -139,3 +147,53 @@ def get_adapter(channel: Optional[str]) -> Optional[PlatformAdapter]:
     if not channel:
         return None
     return ADAPTERS.get(str(channel).strip().lower())
+
+
+# ---------------------------------------------------------------------------
+# 用逆向生成的完整配置覆盖上面的精简值（缺失的字段保留原值）
+# ---------------------------------------------------------------------------
+from dataclasses import replace as _replace
+
+from Channel.adapters.platform_configs import PLATFORM_CONFIGS as _CONFIGS
+
+_FIELD_MAP = {
+    "chat_url": "chat_url",
+    "chat_area": "chat_area",
+    "conversation_item": "conversation_item",
+    "conversation_active": "conversation_active",
+    "message_content": "message_content",
+    "message_left": "message_left",
+    "message_right": "message_right",
+    "message_image": "message_image",
+    "message_product_card": "message_card",
+    "product_card": "product_card",
+    "input": "input_selector",
+    "send_button": "send_button",
+    "buyer_id_attr": "buyer_id_attr",
+    "buyer_id_pattern": "buyer_id_pattern",
+    "auto_message_markers": "auto_message_markers",
+    "login_url_needles": "login_url_needles",
+    "list_url": "list_url",
+    "forward_api": "forward_api",
+    "client_shim": "client_shim",
+}
+
+
+def _overlay_full_configs() -> None:
+    for channel, cfg in _CONFIGS.items():
+        adapter = ADAPTERS.get(channel)
+        if adapter is None or not isinstance(cfg, dict):
+            continue
+        updates = {}
+        for source, target in _FIELD_MAP.items():
+            value = cfg.get(source)
+            if value in (None, "", [], {}):
+                continue
+            if source == "chat_url" and not str(value).startswith("https://"):
+                continue
+            updates[target] = value
+        updates["raw"] = cfg
+        ADAPTERS[channel] = _replace(adapter, **updates)
+
+
+_overlay_full_configs()
