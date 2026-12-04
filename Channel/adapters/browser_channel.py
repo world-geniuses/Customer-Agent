@@ -45,6 +45,36 @@ def get_instance(channel: str, shop_id, user_id) -> Optional["BrowserChatChannel
     return _INSTANCES.get(instance_key(channel, shop_id, user_id))
 
 
+
+
+def extract_goods_id(text: str, adapter: PlatformAdapter) -> str:
+    match = re.search(adapter.goods_id_pattern, text or "")
+    return match.group(1) if match else ""
+
+
+def extract_order_no(text: str, adapter: PlatformAdapter) -> str:
+    match = re.search(adapter.order_no_pattern, text or "")
+    return match.group(1) if match else ""
+
+
+def classify_message(text: str, has_image: bool, adapter: PlatformAdapter):
+    """把一条消息归类：image / goods_card / order_card / text。
+
+    规则与闪回一致：有图片地址优先当图片；文本里出现订单号当订单卡；
+    命中商品卡标记或能解析出商品 ID 当商品卡；否则按普通文本。
+    """
+    text = (text or "").strip()
+    if has_image:
+        return "image", {"text": text}
+    order_no = extract_order_no(text, adapter)
+    if order_no or any(marker in text for marker in adapter.card_text_markers if "订单" in marker):
+        return "order_card", {"text": text, "order_no": order_no}
+    goods_id = extract_goods_id(text, adapter)
+    if goods_id or any(marker in text for marker in adapter.card_text_markers):
+        return "goods_card", {"text": text, "goods_id": goods_id}
+    return "text", {"text": text}
+
+
 class BrowserChatChannel:
     """一个账号一个实例：独立浏览器上下文 + 轮询循环。"""
 
@@ -136,15 +166,15 @@ class BrowserChatChannel:
             except Exception:
                 continue
             await self._page.wait_for_timeout(600)
-            texts = await self._read_messages()
-            for text in texts:
-                key = hashlib.sha1(f"{buyer}|{text}".encode()).hexdigest()
+            for item in await self._read_items():
+                text = item["text"] or item["url"]
+                key = hashlib.sha1(f"{buyer}|{item['kind']}|{text}".encode()).hexdigest()
                 if key in self._seen:
                     continue
                 self._seen[key] = time.time()
-                if self._is_auto_message(text):
+                if self._is_auto_message(item["text"]):
                     continue
-                await self._emit(buyer, text)
+                await self._emit(buyer, item)
             if len(self._seen) > 20000:
                 self._seen.clear()
 
@@ -163,6 +193,32 @@ class BrowserChatChannel:
             pass
         return ""
 
+    async def _read_items(self) -> List[Dict[str, Any]]:
+        """读消息节点，产出 {kind, text, url} 结构。"""
+        nodes = self._page.locator(self.adapter.message_content)
+        count = min(await nodes.count(), 50)
+        items: List[Dict[str, Any]] = []
+        for index in range(max(0, count - 20), count):
+            node = nodes.nth(index)
+            try:
+                text = (await node.inner_text(timeout=1000)).strip()
+            except Exception:
+                text = ""
+            url = ""
+            try:
+                images = node.locator(self.adapter.image_selector)
+                if await images.count() > 0:
+                    url = (await images.first.get_attribute("src")) or ""
+            except Exception:
+                url = ""
+            if not text and not url:
+                continue
+            kind, payload = classify_message(text, bool(url), self.adapter)
+            items.append({"kind": kind, "text": payload.get("text", ""),
+                          "url": url, "goods_id": payload.get("goods_id", ""),
+                          "order_no": payload.get("order_no", "")})
+        return items
+
     async def _read_messages(self) -> List[str]:
         nodes = self._page.locator(self.adapter.message_content)
         count = min(await nodes.count(), 50)
@@ -179,11 +235,24 @@ class BrowserChatChannel:
     def _is_auto_message(self, text: str) -> bool:
         return any(marker in text for marker in self.adapter.auto_message_markers)
 
-    async def _emit(self, buyer: str, text: str):
+    async def _emit(self, buyer: str, item):
         channel_type = _CHANNEL_TYPES.get(self.channel, ChannelType.PINDUODUO)
+        if isinstance(item, str):
+            item = {"kind": "text", "text": item, "url": ""}
+        kind = item.get("kind", "text")
+        if kind == "image" and item.get("url"):
+            ctx_type, content = ContextType.IMAGE, item["url"]
+        elif kind == "goods_card":
+            ctx_type = ContextType.GOODS_CARD
+            content = f"[商品卡] {item.get('text','')} 商品ID:{item.get('goods_id','')}"
+        elif kind == "order_card":
+            ctx_type = ContextType.ORDER_INFO
+            content = f"[订单卡] {item.get('text','')} 订单号:{item.get('order_no','')}"
+        else:
+            ctx_type, content = ContextType.TEXT, item.get("text", "")
         context = Context(
-            type=ContextType.TEXT,
-            content=text,
+            type=ctx_type,
+            content=content,
             channel_type=channel_type,
             kwargs={
                 "shop_id": self.shop_id,

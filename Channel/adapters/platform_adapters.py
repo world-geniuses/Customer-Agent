@@ -36,6 +36,12 @@ class PlatformAdapter:
     client_shim: bool = False
     input_selector: str = ""
     send_key: str = "Enter"
+    # 消息解析（逆向自闪回：卡片/订单/图片在聊天区的识别规则）
+    image_selector: str = "img"
+    card_selector: str = '[class*="card"], [class*="Card"]'
+    card_text_markers: List[str] = field(default_factory=lambda: ["[商品]", "[订单]"])
+    goods_id_pattern: str = r'(?:goods[_-]?id|goodsId|商品ID)[^0-9]{0,6}(\d{6,})'
+    order_no_pattern: str = r'(?:订单号|order[_-]?no|orderId)[^0-9]{0,6}(\d{8,})' 
 
 
 ADAPTERS: Dict[str, PlatformAdapter] = {
@@ -52,6 +58,7 @@ ADAPTERS: Dict[str, PlatformAdapter] = {
         auto_message_markers=["机器人"],
         login_url_needles=["login", "mms.pinduoduo.com/login"],
         list_url="https://mms.pinduoduo.com/goods/goods_list",
+        card_text_markers=["[商品]", "[订单]", "商品卡", "订单卡"],
     ),
     "douyin": PlatformAdapter(
         channel="douyin",
@@ -64,6 +71,7 @@ ADAPTERS: Dict[str, PlatformAdapter] = {
         auto_message_markers=["商家配置发送", "抖音电商智能客服发送", "系统消息", "智能客服"],
         login_url_needles=["login", "passport", "sso"],
         list_url="https://fxg.jinritemai.com/ffa/g/list",
+        card_text_markers=["[商品]", "[订单]", "商品卡", "订单卡"],
     ),
     "kuaishou": PlatformAdapter(
         channel="kuaishou",
@@ -76,6 +84,7 @@ ADAPTERS: Dict[str, PlatformAdapter] = {
         auto_message_markers=["[自动消息]"],
         login_url_needles=["login.kwaixiaodian.com", "login", "passport"],
         list_url="https://s.kwaixiaodian.com/zone/goods/v1/list",
+        card_text_markers=["[商品]", "[订单]", "商品卡"],
     ),
     "xiaohongshu": PlatformAdapter(
         channel="xiaohongshu",
@@ -89,6 +98,7 @@ ADAPTERS: Dict[str, PlatformAdapter] = {
         login_url_needles=["customer.xiaohongshu.com", "cstools/login", "login", "passport"],
         list_url="https://ark.xiaohongshu.com/app-item/list/shelf",
         client_shim=True,
+        card_text_markers=["[商品]", "[订单]", "商品卡"],
     ),
     "xianyu": PlatformAdapter(
         channel="xianyu",
