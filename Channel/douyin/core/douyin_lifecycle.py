@@ -204,14 +204,14 @@ class LifecycleMixin:
             if connected:
                 await self._pigeon_wait(shop_id, user_id, username, on_success, on_failure)
                 return
-            if getattr(self, "use_bridge", False):
+            if getattr(self, "use_bridge", True):
                 self.logger.warning(f"消息通道回退浏览器桥: {shop_id}-{username}")
                 await self._init_bridge(shop_id, user_id, username, on_success, on_failure)
                 return
             raise ConnectionError("飞鸽 pigeon 会话不可用，请重新登录以刷新会话凭据")
 
         # 方案A：浏览器桥模式（默认兜底）。绕过 pigeon 签名/WS protobuf，直接驱动飞鸽网页。
-        if getattr(self, "use_bridge", False):
+        if getattr(self, "use_bridge", True):
             await self._init_bridge(shop_id, user_id, username, on_success, on_failure)
             return
 
@@ -511,9 +511,23 @@ class LifecycleMixin:
                 )
                 return False
 
-            transport = PigeonTransport(
-                PigeonSession.from_json(str(session_path)), PIGEON_TEMPLATE_PATH
-            )
+            # 发送帧模板（dy_send_capture.json）由抓包生成，不随源码分发；
+            # 缺失时必须给出可执行的提示，而不是让 FileNotFoundError 冒泡。
+            try:
+                transport = PigeonTransport(
+                    PigeonSession.from_json(str(session_path)), PIGEON_TEMPLATE_PATH
+                )
+            except FileNotFoundError:
+                self.status_manager.update_status(
+                    shop_id, user_id, username, ConnectionState.ERROR,
+                    "missing_pigeon_template",
+                )
+                self.logger.error(
+                    f"发送帧模板缺失: {PIGEON_TEMPLATE_PATH}，"
+                    f"pigeon 通道无法启动（{shop_id}-{username}）；"
+                    "请重新抓包补齐模板，或改用浏览器桥模式"
+                )
+                return False
             try:
                 ok = await asyncio.to_thread(transport.connect, 15)
             except Exception as e:
@@ -825,6 +839,13 @@ class LifecycleMixin:
                     text = str(m.get("text") or "").strip()
                     if not conv or not text:
                         continue
+                    # 卡片/图片类消息只有占位符，补成可理解的描述，AI 才会回复
+                    if text == "[商品]":
+                        text = "[商品卡] 买家发来一张商品卡（不是订单）。请围绕这张商品卡回复：介绍/推荐该商品或询问想了解哪方面，不要询问订单号"
+                    elif text == "[订单]":
+                        text = "[订单卡] 买家发来一张订单卡，可调用 query_order_status 查询订单状态"
+                    elif text in ("[图片]", "[视频]"):
+                        text = f"{text} 买家发来一条{text[1:-1]}消息，请按内容回复"
                     # 商家侧同样要按「会话 + 时间戳 + 正文」去重。游标每轮回退
                     # 5 秒，同一条人工回复会被反复读到；不去重就会每 0.4 秒
                     # 重新标记一次转人工，日志刷屏且掩盖真正的新消息。
@@ -854,6 +875,13 @@ class LifecycleMixin:
                     text = str(m.get("text") or "").strip()
                     if not conv or not text:
                         continue
+                    # 卡片/图片类消息只有占位符，补成可理解的描述，AI 才会回复
+                    if text == "[商品]":
+                        text = "[商品卡] 买家发来一张商品卡（不是订单）。请围绕这张商品卡回复：介绍/推荐该商品或询问想了解哪方面，不要询问订单号"
+                    elif text == "[订单]":
+                        text = "[订单卡] 买家发来一张订单卡，可调用 query_order_status 查询订单状态"
+                    elif text in ("[图片]", "[视频]"):
+                        text = f"{text} 买家发来一条{text[1:-1]}消息，请按内容回复"
                     # 回填发送所需上下文：买家 ID / 店铺 ID / 当前子会话 ID。
                     # v3 的消息条目自带这三个字段，不需要再额外请求。
                     self._fill_conv_state(transport, m)
@@ -874,6 +902,7 @@ class LifecycleMixin:
                         "conv_id": conv,
                         "msg_id": str(m.get("msg_id") or ""),
                         "text": text,
+                        "media_url": m.get("media_url") or "",
                         "ts": ts,
                         "security_receiver_id": m.get("security_sender_id") or "",
                         "shop_id": m.get("shop_id") or "",

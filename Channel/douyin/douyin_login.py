@@ -174,12 +174,13 @@ class DouyinLogin():
             return
         profile_dir = Path(user_data_dir)
         removed = []
-        for name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+        for name in ("SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile"):
             try:
                 (profile_dir / name).unlink(missing_ok=True)
                 removed.append(name)
             except Exception:
-                pass
+                # 删不掉说明有进程正持有这个 profile，调用方需要感知
+                self.logger.warning(f"profile 锁文件无法删除（可能被占用）: {name}")
         if removed:
             self.logger.debug(f"已清理 profile 锁文件 {removed}: {user_data_dir}")
 
@@ -254,10 +255,35 @@ class DouyinLogin():
             attempts.append(f"chromium(bundled): {type(e).__name__}: {e}")
             self.logger.warning(f"启动 Playwright Chromium 失败: {type(e).__name__}")
 
+        # 所有方案都失败：若 profile 仍被占用（lockfile 删不掉），
+        # 换一个全新目录再试一次，让用户至少能完成登录（登录态会重新建立）。
+        if (Path(user_data_dir) / "lockfile").exists():
+            fresh_dir = f"{user_data_dir}-fresh"
+            self.logger.warning(
+                f"浏览器 profile 疑似被占用（{user_data_dir}），改用全新目录重试: {fresh_dir}"
+            )
+            if exe_path:
+                handle = await self._launch_via_cdp(
+                    playwright, exe_path, fresh_dir, headless
+                )
+                if handle is not None:
+                    return handle
+            try:
+                return await playwright.chromium.launch_persistent_context(
+                    fresh_dir,
+                    executable_path=exe_path,
+                    headless=headless,
+                    args=self._LAUNCH_ARGS,
+                    timeout=30000,
+                )
+            except Exception as e:
+                attempts.append(f"fresh-profile: {type(e).__name__}: {e}")
+
         raise RuntimeError(
             "未找到可用的浏览器。尝试过的方案：\n  - " +
             "\n  - ".join(attempts) +
-            "\n请安装 Google Chrome 或 Microsoft Edge 后重试。"
+            "\n如果该账号的浏览器窗口还开着，请先关闭后重试；"
+            "或安装 Google Chrome / Microsoft Edge。"
         )
 
     async def _launch_via_cdp(self, playwright, exe_path, user_data_dir, headless):
@@ -407,7 +433,30 @@ class DouyinLogin():
             else:
                 self.logger.info("检测到已登录状态，跳过登录步骤")
 
-            # ---- 3. 登录成功 → 抓取 pigeon 会话凭据 ----
+            # ---- 3. 工作台可能仍提示登录过期（fxg 登录未同步到 im 域）----
+            # 此时直接抓 WS 会一无所获，给用户一次手动补登录的机会。
+            try:
+                await page.goto(
+                    DouyinLogin.WORKSPACE_URL,
+                    wait_until="domcontentloaded", timeout=60000,
+                )
+                await page.wait_for_timeout(3000)
+                expired = await page.locator("text=登录已过期").first.count() > 0
+            except Exception:
+                expired = False
+            if expired:
+                self.logger.warning(
+                    "飞鸽工作台提示登录已过期，跳转登录页等待手动完成…"
+                )
+                await page.goto(
+                    DouyinLogin.LOGIN_URL,
+                    wait_until="domcontentloaded", timeout=60000,
+                )
+                if not await self._wait_login_success(page, timeout=180):
+                    self.logger.error("手动登录未完成（工作台仍不可用）")
+                    return False
+
+            # ---- 4. 登录成功 → 抓取 pigeon 会话凭据 ----
             self.logger.info("登录成功，正在获取会话凭据…")
             session = await self._capture_pigeon_session(page)
             if not session:
@@ -440,7 +489,9 @@ class DouyinLogin():
                 "msToken": session.get("msToken"),
             }, ensure_ascii=False)
         except Exception as e:
-            self.logger.error(f"登录失败: {type(e).__name__}")
+            self.logger.error(
+                f"登录失败: {type(e).__name__}: {str(e)[:200]}"
+            )
             return False
         finally:
             if context:
@@ -483,8 +534,12 @@ class DouyinLogin():
         try:
             await page.locator("input[placeholder='手机号码']").first.fill(self.name, timeout=6000)
         except Exception as e:
-            self.logger.error(f"手机号输入框定位失败: {type(e).__name__}")
-            return False
+            # 登录页改版后选择器可能失效：不再直接失败，交给用户手动登录
+            self.logger.warning(
+                f"手机号输入框定位失败（{type(e).__name__}），"
+                "请在浏览器窗口内手动完成登录（扫码或短信）"
+            )
+            return await self._wait_login_success(page, timeout=180)
         await self._check_agree(page)
         try:
             await page.get_by_text("发送验证码").first.click(timeout=6000)
@@ -570,27 +625,70 @@ class DouyinLogin():
         """跳转飞鸽工作台，挂 WS 捕获 token/pigeon_sign/device_id。"""
         captured: Dict[str, Any] = {}
 
-        def on_ws(ws):
-            url = ws.url or ""
-            if "ws.fxg.jinritemai.com" in url:
-                q = parse_qs(urlsplit(url).query)
-                captured["token"] = q.get("token", [""])[0]
-                captured["pigeon_sign"] = q.get("pigeon_sign", [""])[0]
-                captured["device_id"] = q.get("device_id", [""])[0]
-                captured["aid"] = q.get("aid", ["1383"])[0]
-                captured["access_key"] = q.get("access_key", [DouyinLogin.DEFAULT_ACCESS_KEY])[0]
-                self.logger.debug(
-                    f"WS 参数已捕获: token={captured['token'][:14]}... "
-                    f"pigeon_sign={captured['pigeon_sign'][:14]}..."
-                )
+        def handle_ws_url(url: str) -> None:
+            if "ws.fxg.jinritemai.com" not in (url or ""):
+                return
+            q = parse_qs(urlsplit(url).query)
+            captured["token"] = q.get("token", [""])[0]
+            captured["pigeon_sign"] = q.get("pigeon_sign", [""])[0]
+            captured["device_id"] = q.get("device_id", [""])[0]
+            captured["aid"] = q.get("aid", ["1383"])[0]
+            captured["access_key"] = q.get("access_key", [DouyinLogin.DEFAULT_ACCESS_KEY])[0]
+            self.logger.info(
+                f"WS 参数已捕获: token={captured['token'][:14]}... "
+                f"pigeon_sign={captured['pigeon_sign'][:14]}..."
+            )
 
+        def on_ws(ws):
+            handle_ws_url(ws.url or "")
+
+        # 登录跳转后原标签页可能被替换/关闭（抖音登录页会重开窗口），
+        # 这里切到当前存活的页面再挂监听，否则 goto 会抛 TargetClosedError。
+        if page.is_closed():
+            live = [pg for pg in page.context.pages if not pg.is_closed()]
+            page = live[-1] if live else await page.context.new_page()
         page.on("websocket", on_ws)
-        await page.goto(DouyinLogin.WORKSPACE_URL, wait_until="domcontentloaded", timeout=60000)
-        deadline = asyncio.get_event_loop().time() + 40
-        while asyncio.get_event_loop().time() < deadline:
-            if captured.get("token") and captured.get("pigeon_sign"):
-                break
-            await page.wait_for_timeout(1000)
+        cdp = None
+        try:
+            cdp = await page.context.new_cdp_session(page)
+            await cdp.send("Network.enable")
+            cdp.on(
+                "Network.webSocketCreated",
+                lambda event: handle_ws_url(event.get("url", "")),
+            )
+        except Exception as exc:
+            self.logger.warning(f"CDP WebSocket 监听不可用，回退页面事件: {type(exc).__name__}")
+        try:
+            await page.goto(DouyinLogin.WORKSPACE_URL, wait_until="domcontentloaded", timeout=60000)
+        except Exception as exc:
+            self.logger.warning(f"打开飞鸽工作台失败，重试一次: {type(exc).__name__}: {str(exc)[:120]}")
+            live = [pg for pg in page.context.pages if not pg.is_closed()]
+            page = live[-1] if live else await page.context.new_page()
+            page.on("websocket", on_ws)
+            await page.goto(DouyinLogin.WORKSPACE_URL, wait_until="commit", timeout=60000)
+
+        async def wait_capture(seconds: float) -> bool:
+            end = asyncio.get_event_loop().time() + seconds
+            while asyncio.get_event_loop().time() < end:
+                if captured.get("token") and captured.get("pigeon_sign"):
+                    return True
+                await page.wait_for_timeout(1000)
+            return bool(captured.get("token") and captured.get("pigeon_sign"))
+
+        # 关键：登录跳转时飞鸽的 WS 已经建好，而监听是之后才挂上的；
+        # goto 同一个地址不会重建连接，所以先等一小会儿，没抓到就强制刷新，
+        # 让页面重新建立 WS（带时间戳避免命中缓存）。
+        if not await wait_capture(12):
+            self.logger.info("未捕获到 WS，强制刷新飞鸽工作台以重建连接…")
+            try:
+                await page.reload(wait_until="domcontentloaded", timeout=60000)
+            except Exception:
+                await page.goto(
+                    f"{DouyinLogin.WORKSPACE_URL}?_ts={int(asyncio.get_event_loop().time())}",
+                    wait_until="domcontentloaded", timeout=60000,
+                )
+            await wait_capture(30)
+
         if not captured.get("token") or not captured.get("pigeon_sign"):
             return None
 

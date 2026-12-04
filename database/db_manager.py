@@ -45,9 +45,17 @@ class DatabaseManager:
 
     def init_db(self):
         """初始化渠道信息"""
-        channel_name = "pinduoduo"
-        description = "拼多多"
-        self.add_channel(channel_name, description)
+        for channel_name, description in (
+            ("pinduoduo", "拼多多"),
+            ("douyin", "抖音"),
+            ("kuaishou", "快手"),
+            ("xiaohongshu", "小红书"),
+            ("xianyu", "闲鱼"),
+            ("wechat", "微信小店"),
+            ("jingdong", "京东"),
+            ("taobao", "淘宝"),
+        ):
+            self.add_channel(channel_name, description)
 
 
     def get_session(self):

@@ -292,17 +292,35 @@ class PigeonTransport:
         d = json.load(open(template_path, encoding="utf-8"))
         frames = [__import__("base64").b64decode(f["b64"]) for f in d["ws_sent"] if "b64" in f]
         self._frames_by_cmd = {cmd: frame for frame in frames if (cmd := _cmd_of(frame))}
-        self._handshake = frames[0:2]      # 10008 / 10009
-        self._send_tmpl = frames[8]        # 10018 发送帧模板
-        # 10011 注册帧（含 shop_id，让服务端把连接归属到店铺；缺它收不到任何推送）
-        self._register = next((f for f in frames if _cmd_of(f) == 10011), None)
-        self._send_tmpl = self._frames_by_cmd.get(10018)
-        # 10013 打开会话帧：发送前必须针对当前会话补发，否则已关闭会话会 ACK
+        self._handshake = frames[0:2]
+        # 发送帧按结构识别（payload 的 type=text），不能写死命令号：
+        # 2026-12 实测网页端发送命令已从 10018 变为 10016。
+        self._send_tmpl = next((f for f in frames if self._is_text_send_frame(f)), None)
+        if self._send_tmpl is None:
+            self._send_tmpl = self._frames_by_cmd.get(10018)
+        # 注册帧：旧版 10011，新版 10012
+        self._register = self._frames_by_cmd.get(10011) or self._frames_by_cmd.get(10012)
+        # 打开会话帧：发送前必须针对当前会话补发，否则已关闭会话会 ACK
         # 但不会实际投递到买家端。
-        self._open_conversation = next((f for f in frames if _cmd_of(f) == 10013), None)
-        self._start_conversation = self._frames_by_cmd.get(10016)
+        self._open_conversation = next(
+            (f for f in frames if _cmd_of(f) in (10013, 10014)), None
+        )
+        # 新会话起始帧；旧版是 10016，新版 10016 已被发送帧占用
+        start = self._frames_by_cmd.get(10016)
+        self._start_conversation = start if start is not self._send_tmpl else None
         # 保存模板帧自身凭据（当外部传入的 session 与模板同源时使用）
         self._tmpl_session = self._extract_session(frames[0])
+
+    @staticmethod
+    def _is_text_send_frame(frame: bytes) -> bool:
+        """判断一帧是否为「发送文本」帧：payload kv 的 type=text。"""
+        try:
+            f8 = get_bytes_field(frame, 8)
+            inner = get_bytes_field(f8, 8) if f8 else None
+            payload = get_bytes_field(inner, 100) if inner else None
+            return bool(payload) and _kvmap(payload).get("type") == "text"
+        except Exception:
+            return False
 
     @staticmethod
     def _load_image_send_template():
@@ -445,6 +463,84 @@ class PigeonTransport:
             out.append(self._queue.get_nowait())
         return out
 
+    CARD_URL = "https://pigeon.jinritemai.com/backstage/sendCard"
+
+    def send_mallGoodsCard(self, conv_id: str, goods_id, biz_type: int = 2):
+        """发送商品卡（HTTP JSON 接口，2026-12 抓包实证）。
+
+        POST https://pigeon.jinritemai.com/backstage/sendCard
+        body: data_id=goods_id, card_type=goods_card, content="[商品]",
+              message_ext 内带 goods_id，security_conversation_id 由
+              security_receiver_id + shop_id 拼出。
+        """
+        state = self.conv_state.get(str(conv_id), {})
+        sec = state.get("security_receiver_id", "")
+        shop = state.get("shop_id", "")
+        if not sec or not shop:
+            try:
+                self._refresh_conv_context(conv_id)
+            except Exception:
+                pass
+            state = self.conv_state.get(str(conv_id), {})
+            sec = state.get("security_receiver_id", "")
+            shop = state.get("shop_id", "")
+        if not sec or not shop:
+            return {"success": False, "reason": "missing_conversation_context"}
+
+        message_ext = json.dumps({
+            "type": "goods_card",
+            "card_type": "goods_card",
+            "tag_valid": "1",
+            "goods_id": str(goods_id),
+            "source_key": "assistant_tool_send_product_card",
+            "p:uuid": str(uuid.uuid4()),
+        }, ensure_ascii=False)
+        body = {
+            "data_id": str(goods_id),
+            "card_type": "goods_card",
+            "content": "[商品]",
+            "message_ext": message_ext,
+            "backend_ext": {"service_entity_id": ""},
+            "security_conversation_id": f"{sec}:{shop}::2:1:pigeon",
+        }
+        # PigeonSession.cookies 已经是 "k=v; k=v" 形式的 Cookie 头
+        cookie_header = self.session.cookies or ""
+        request = urllib.request.Request(
+            self.CARD_URL,
+            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            method="POST",
+        )
+        request.add_header("Content-Type", "application/json")
+        if cookie_header:
+            request.add_header("Cookie", cookie_header)
+        try:
+            try:
+                response = urllib.request.urlopen(request, timeout=15)
+            except Exception:
+                opener = urllib.request.build_opener(
+                    urllib.request.ProxyHandler({})
+                )
+                response = opener.open(request, timeout=15)
+            with response:
+                raw = response.read()
+                text = raw.decode("utf-8", "ignore")
+                try:
+                    payload = json.loads(text)
+                except Exception:
+                    payload = {}
+                ok = (
+                    response.status == 200
+                    and payload.get("code") == 0
+                    and (payload.get("data") or {}).get("success", True)
+                )
+                return {
+                    "success": bool(ok),
+                    "status": response.status,
+                    "body": text[:200],
+                }
+        except Exception as exc:
+            return {"success": False, "reason": type(exc).__name__}
+
     def send_text(self, conv_id: str, text: str, security_receiver_id: str = "",
                   shop_id: str = "", talk_id: str = "") -> bool:
         """按飞鸽完整协议发送文本，以商家侧回声确认真实投递。
@@ -553,6 +649,14 @@ class PigeonTransport:
 
         state = self.conv_state.setdefault(str(conv_id), {})
         talk_id = str(state.get("talk_id") or "")
+        if not talk_id or not state.get("security_receiver_id") or not state.get("shop_id"):
+            # 上下文缺失/过期时先补一次，避免拿旧短 ID 发送（只 ACK 不投递）
+            try:
+                self._refresh_conv_context(conv_id)
+                state = self.conv_state.setdefault(str(conv_id), {})
+                talk_id = str(state.get("talk_id") or "") or talk_id
+            except Exception:
+                pass
 
         async def send_control(command, pause=0.12):
             frame = self._rebuild_control_frame(
@@ -563,13 +667,17 @@ class PigeonTransport:
             await asyncio.sleep(pause)
 
         async def send_start_and_text(short_id):
-            start_frame = self._rebuild_start_conversation_frame(
-                conv_id, security_receiver_id, shop_id, self._ack_ticket, short_id
-            )
-            if not start_frame:
-                return "missing_start_template"
-            await self._ws.send(start_frame)
-            await asyncio.sleep(0.3)
+            # 旧协议：10016 开始会话 → 10017 → 10018 文本。
+            # 新协议（2026-12 实测）：10016 本身就是带正文的发送帧，
+            # 没有独立的开始会话帧，直接发文本帧即可。
+            if self._start_conversation is not None:
+                start_frame = self._rebuild_start_conversation_frame(
+                    conv_id, security_receiver_id, shop_id, self._ack_ticket, short_id
+                )
+                if not start_frame:
+                    return "missing_start_template"
+                await self._ws.send(start_frame)
+                await asyncio.sleep(0.3)
             # 10017：抓包序列里紧跟 10016 的会话确认帧，缺它会丢正文。
             #
             # 2026-11-11 01:10 真机定位：浏览器的完整发送序列是
@@ -578,8 +686,9 @@ class PigeonTransport:
             # 宽容，照样投递；一旦会话被平台智能客服接过、或超时关闭后重开，
             # 缺 10017 的正文帧会拿到 ACK code=0 但被静默丢弃（text_no_echo）。
             await send_control(10017, pause=0.12)
+            text_command = _cmd_of(self._send_tmpl) if self._send_tmpl else 10018
             text_frame = self._rebuild_message_frame(
-                10018, conv_id, text, security_receiver_id, shop_id,
+                text_command, conv_id, text, security_receiver_id, shop_id,
                 self._ack_ticket, short_id,
             )
             if not text_frame:
@@ -642,6 +751,62 @@ class PigeonTransport:
                     "conv_id": str(conv_id), "short_id": str(short_id),
                 }
                 return True
+
+        # 5) 仍无回声：talk_id 可能是旧的子会话 ID，改用 10015 ACK 返回的
+        #    服务端当前会话短 ID 再试一次（真机：旧 ID 只 ACK 不投递）。
+        fallback_short = int(self._ack_conversation_short_id or 0)
+        if fallback_short and str(fallback_short) != str(short_id):
+            await asyncio.sleep(0.2)
+            error = await send_start_and_text(fallback_short)
+            if not error and await self._wait_text_echo(text, 5.0):
+                state["conversation_short_id"] = str(fallback_short)
+                self.last_send_result = {
+                    "ok": True, "reason": "text_echo_confirmed_ack_short_id",
+                    "conv_id": str(conv_id), "short_id": str(fallback_short),
+                }
+                return True
+
+        # 6) 仍无回声：刷新会话上下文（talk_id 可能已轮换）后再试一次
+        try:
+            self._refresh_conv_context(conv_id)
+            refreshed = str(self.conv_state.get(str(conv_id), {}).get("talk_id") or "")
+        except Exception:
+            refreshed = ""
+        if refreshed and refreshed != talk_id:
+            await asyncio.sleep(0.2)
+            error = await send_start_and_text(int(refreshed))
+            if not error and await self._wait_text_echo(text, 5.0):
+                state["talk_id"] = refreshed
+                self.last_send_result = {
+                    "ok": True, "reason": "text_echo_confirmed_refreshed_talk",
+                    "conv_id": str(conv_id), "short_id": refreshed,
+                }
+                return True
+
+        # 7) 回声没等到不代表没投递：用 HTTP 时间线确认一次，
+        #    避免「消息已发出但被判失败」导致 AI 回复丢失。
+        try:
+            from tools.reverse_probe.douyin.pigeon_http import PigeonHttp
+            from utils.runtime_path import get_temp_path
+
+            http = PigeonHttp(
+                self.session, str(get_temp_path("dy_usermsg_template.json"))
+            )
+            recent = http.pull_messages(
+                int(time.time() * 1e6) - int(120 * 1e6)
+            )
+            for msg in recent:
+                if (
+                    str(msg.get("conv_id") or "") == str(conv_id)
+                    and str(msg.get("text") or "").strip() == str(text).strip()
+                ):
+                    self.last_send_result = {
+                        "ok": True, "reason": "text_confirmed_via_http",
+                        "conv_id": str(conv_id), "short_id": str(short_id),
+                    }
+                    return True
+        except Exception:
+            pass
 
         self.last_send_result = {
             "ok": False, "reason": "text_no_echo", "conv_id": str(conv_id),
@@ -1163,7 +1328,7 @@ class PigeonTransport:
         return replace_bytes_field(frame, 8, f8_with_sign) if f8_with_sign != f8 else frame
 
     def _rebuild_send_frame(self, conv_id, text, security_receiver_id, shop_id):
-        """基于模板帧重建发送帧（10018）。"""
+        """基于模板帧重建发送帧（命令号随版本变化，模板按结构识别）。"""
         tmpl = self._send_tmpl
         new_ts = int(time.time() * 1000)
         # 网页端为这两个去重/追踪字段分别生成 RFC 4122 UUID 字符串

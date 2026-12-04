@@ -242,8 +242,8 @@ class TestGetShopProductsTool(unittest.TestCase):
 class TestSendGoodsLinkDouyin(unittest.TestCase):
     """send_goods_link 抖音：商品存在→校验通过；不存在→无效提示"""
 
-    def test_douyin_product_exists_returns_hint(self):
-        """抖音：商品存在且校验通过 → 返回"商品已找到"提示（不调拼多多发送）"""
+    def test_douyin_product_exists_sends_card(self):
+        """抖音：商品校验通过后走 DouyinSender 发商品卡（不再返回待接入提示）"""
         fake_product = _FakeProduct(goods_id=123456, goods_name="抖音测试商品")
         fake_ks = _FakeKnowledgeService(detail_product=fake_product)
         params = SendGoodsLinkParams(
@@ -253,15 +253,19 @@ class TestSendGoodsLinkDouyin(unittest.TestCase):
             shop_id="douyin_test",
             user_id="user1",
         )
+        fake_sender = mock.Mock()
+        fake_sender.send_product_card.return_value = {"success": True}
         with _patch_di_container(fake_ks), \
-             mock.patch("bridge.sender.get_sender") as mock_get_sender:
+             mock.patch(
+                 "Agent.CustomerAgent.tools.send_goods_link.get_sender",
+                 return_value=fake_sender,
+             ) as mock_get_sender:
             result = send_goods_link(params)
 
         self.assertIsInstance(result, str)
-        self.assertIn("商品已找到", result)
-        self.assertIn("抖音测试商品", result)
-        # 抖音不调发送器（商品卡待接入）
-        mock_get_sender.assert_not_called()
+        self.assertIn("商品卡片发送成功", result)
+        mock_get_sender.assert_called_once_with("douyin")
+        fake_sender.send_product_card.assert_called_once()
 
     def test_douyin_product_not_found_returns_invalid(self):
         """抖音：商品不存在 → 返回商品不属于当前店铺或已失效提示"""
@@ -302,11 +306,17 @@ class TestSendGoodsLinkDouyin(unittest.TestCase):
             shop_id="douyin_test",
             user_id="user1",
         )
+        fake_sender = mock.Mock()
+        fake_sender.send_product_card.return_value = {"success": True}
         with _patch_di_container(fake_ks), \
-             mock.patch("Channel.pinduoduo.utils.API.product_manager.ProductManager") as mock_pdd_pm:
+             mock.patch("Channel.pinduoduo.utils.API.product_manager.ProductManager") as mock_pdd_pm, \
+             mock.patch(
+                 "Agent.CustomerAgent.tools.send_goods_link.get_sender",
+                 return_value=fake_sender,
+             ):
             result = send_goods_link(params)
         mock_pdd_pm.assert_not_called()
-        self.assertIn("商品已找到", result)
+        self.assertIn("商品卡片发送成功", result)
 
 
 if __name__ == "__main__":

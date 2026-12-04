@@ -13,6 +13,9 @@ class ChannelType(str, Enum):
     TAOBAO = "taobao"
     DOUYIN = "douyin"
     KUAISHOU = "kuaishou"
+    XIAOHONGSHU = "xiaohongshu"
+    XIANYU = "xianyu"
+    WECHAT = "wechat"
 
     def __str__(self):
         return self.value

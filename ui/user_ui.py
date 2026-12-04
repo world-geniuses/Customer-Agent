@@ -1,19 +1,325 @@
 # 账号管理界面
 
 import asyncio
+import math
 from typing import Any, Dict, Optional
-from PyQt6.QtCore import Qt, pyqtSignal, QThread, pyqtSignal as Signal, QTimer
+from PyQt6.QtCore import (Qt, pyqtSignal, QThread, pyqtSignal as Signal, QTimer,
+                          QPointF, QSize, QRectF, QPropertyAnimation, QEasingCurve)
 from PyQt6.QtWidgets import (QFrame, QHBoxLayout, QVBoxLayout, QWidget, QLabel,
                             QMessageBox, QDialog, QFormLayout)
-from PyQt6.QtGui import QFont, QPixmap, QPainter, QPainterPath
+from PyQt6.QtGui import QFont, QPixmap, QPainter, QPainterPath, QColor, QPen
 from qfluentwidgets import (CardWidget, SubtitleLabel, CaptionLabel, BodyLabel,
                            PrimaryPushButton, PushButton, StrongBodyLabel,
-                           InfoBadge, ScrollArea, FluentIcon as FIF)
+                           InfoBadge, ScrollArea, IconWidget,
+                           FluentIcon as FIF)
 from service.account_service import account_service
+from service.dsh_import import DshShopImporter, load_accounts
 from utils.logger_loguru import get_logger
 from utils.safe_image_fetch import fetch_image
 
 logger = get_logger("UserUI")
+
+
+class DshImportThread(QThread):
+    """后台执行 DSH 导入，逐个节点推送进度。"""
+
+    progress = pyqtSignal(str)
+    node_started = pyqtSignal(str)
+    node_done = pyqtSignal(object)
+    done = pyqtSignal(object)  # DshImportOutcome 或异常
+
+    def run(self):
+        try:
+            outcome = DshShopImporter().run(
+                progress=self.progress.emit, on_event=self._forward_event
+            )
+            self.done.emit(outcome)
+        except Exception as exc:
+            self.done.emit(exc)
+
+    def _forward_event(self, kind, payload):
+        if kind == "start":
+            self.node_started.emit(payload)
+        else:
+            self.node_done.emit(payload)
+
+
+class _TimelineRail(QWidget):
+    """状态图标 + 连接线；pending 时画旋转弧线。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._status = "pending"
+        self._line_color = QColor("#E1E4E8")
+        self._last = True
+        self._angle = 0
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._tick)
+        self.setFixedWidth(30)
+        self.setMinimumHeight(30)
+
+    def sizeHint(self):
+        return QSize(30, 30)
+
+    def set_state(self, status: str, line_color: str, last: bool):
+        self._status = status
+        self._line_color = QColor(line_color)
+        self._last = last
+        if status == "pending":
+            self._timer.start(40)
+        else:
+            self._timer.stop()
+        self.update()
+
+    def _tick(self):
+        self._angle = (self._angle + 30) % 360
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        cx, cy, radius = 15, 15, 11
+
+        if not self._last:
+            painter.setPen(QPen(self._line_color, 2))
+            painter.drawLine(cx, cy + radius + 4, cx, self.height())
+
+        if self._status == "pending":
+            painter.setPen(QPen(QColor("#E5E7EB"), 2))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(QPointF(cx, cy), radius, radius)
+            radians = math.radians(self._angle)
+            dot_x = cx + (radius - 3) * math.cos(radians)
+            dot_y = cy + (radius - 3) * math.sin(radians)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#2563EB"))
+            painter.drawEllipse(QPointF(dot_x, dot_y), 3, 3)
+            return
+
+        if self._status == "skipped":
+            painter.setPen(QPen(QColor("#9CA3AF"), 1.5))
+            painter.setBrush(QColor("#FFFFFF"))
+        else:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#16A34A" if self._status == "success" else "#DC2626"))
+        painter.drawEllipse(QPointF(cx, cy), radius, radius)
+
+        glyph_color = "#9CA3AF" if self._status == "skipped" else "#FFFFFF"
+        pen = QPen(QColor(glyph_color), 2)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        if self._status == "success":
+            painter.drawPolyline(
+                QPointF(cx - 4.5, cy + 0.5), QPointF(cx - 1, cy + 4),
+                QPointF(cx + 5, cy - 3.5),
+            )
+        elif self._status == "failed":
+            painter.drawLine(QPointF(cx - 4, cy - 4), QPointF(cx + 4, cy + 4))
+            painter.drawLine(QPointF(cx + 4, cy - 4), QPointF(cx - 4, cy + 4))
+        else:
+            painter.drawLine(QPointF(cx - 4.5, cy), QPointF(cx + 4.5, cy))
+
+
+class _ProgressBar(QWidget):
+    """细进度条：底色浅灰，已完成部分为主题蓝。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._done = 0
+        self._total = 1
+        self.setFixedHeight(6)
+
+    def set_progress(self, done: int, total: int):
+        self._done = max(0, int(done))
+        self._total = max(1, int(total))
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        radius = self.height() / 2
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#E5E7EB"))
+        painter.drawRoundedRect(QRectF(0, 0, self.width(), self.height()), radius, radius)
+        ratio = min(1.0, self._done / self._total)
+        if ratio > 0:
+            painter.setBrush(QColor("#2563EB"))
+            painter.drawRoundedRect(
+                QRectF(0, 0, self.width() * ratio, self.height()), radius, radius
+            )
+
+
+class _TimelineNode(QWidget):
+    """一个店铺的导入节点：绿=成功，红=失败，灰=跳过。"""
+
+    COLORS = {"success": "#16A34A", "failed": "#DC2626", "skipped": "#9CA3AF"}
+    LABELS = {"success": "成功", "failed": "失败", "skipped": "跳过", "pending": "导入中…"}
+
+    def __init__(self, label: str, parent=None):
+        super().__init__(parent)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(10)
+
+        self._rail = _TimelineRail()
+        row.addWidget(self._rail)
+
+        text_layout = QVBoxLayout()
+        text_layout.setContentsMargins(0, 3, 0, 16)
+        text_layout.setSpacing(2)
+        text_layout.addWidget(BodyLabel(label))
+        self._detail = CaptionLabel("")
+        self._detail.setWordWrap(True)
+        self._detail.setStyleSheet("color: #6B7280;")
+        self._detail.hide()
+        text_layout.addWidget(self._detail)
+        row.addLayout(text_layout, 1)
+
+        self.set_state("pending")
+
+    def set_last(self, last: bool):
+        self._rail.set_state(self._rail._status, self._rail._line_color.name(), last)
+
+    def set_state(self, status: str, node=None):
+        color = self.COLORS.get(status, "#9CA3AF")
+        line_color = color if status in ("success", "failed") else "#E1E4E8"
+        self._rail.set_state(status, line_color, self._rail._last)
+        if status == "pending":
+            self._detail.hide()
+            return
+        detail = " · ".join(p for p in (node.title, node.detail) if p) if node else ""
+        self._detail.setText(detail)
+        self._detail.setVisible(bool(detail))
+
+
+class DshImportDialog(QDialog):
+    """导入过程中实时显示节点，逐个出现。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("dshImportDialog")
+        self.setWindowTitle("DSH 导入")
+        self.setModal(True)
+        self.resize(640, 500)
+        self.setStyleSheet(
+            "QDialog#dshImportDialog { background: #F7F8FA; }"
+        )
+        self._running = True
+        self._nodes = {}
+        self._last_node = None
+        self._results = []
+        self._total = 0
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 20, 22, 16)
+        layout.setSpacing(12)
+
+        header = QHBoxLayout()
+        header.setSpacing(10)
+        self._icon = IconWidget(FIF.CLOUD_DOWNLOAD)
+        self._icon.setFixedSize(28, 28)
+        header.addWidget(self._icon)
+
+        header_text = QVBoxLayout()
+        header_text.setSpacing(2)
+        self._title = SubtitleLabel("正在从 DSH 导入店铺")
+        self._summary = CaptionLabel("准备中…")
+        self._summary.setStyleSheet("color: #6B7280;")
+        header_text.addWidget(self._title)
+        header_text.addWidget(self._summary)
+        header.addLayout(header_text, 1)
+        layout.addLayout(header)
+
+        self._progress = _ProgressBar(self)
+        layout.addWidget(self._progress)
+
+        self._scroll = ScrollArea(self)
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll.setStyleSheet("ScrollArea { border: none; background: transparent; }")
+
+        container = QWidget()
+        container.setStyleSheet("background: transparent;")
+        self._nodes_layout = QVBoxLayout(container)
+        self._nodes_layout.setContentsMargins(2, 10, 6, 0)
+        self._nodes_layout.setSpacing(0)
+        self._nodes_layout.addStretch()
+        self._scroll.setWidget(container)
+        layout.addWidget(self._scroll, 1)
+
+        self._ok = PrimaryPushButton("完成")
+        self._ok.setEnabled(False)
+        self._ok.clicked.connect(self.accept)
+        layout.addWidget(self._ok, 0, Qt.AlignmentFlag.AlignRight)
+
+    def set_total(self, total: int):
+        self._total = max(int(total), 1)
+        self._progress.set_progress(0, self._total)
+
+    def add_pending(self, label: str):
+        if self._last_node is not None:
+            self._last_node.set_last(False)
+        widget = _TimelineNode(label)
+        widget.set_last(True)
+        self._last_node = widget
+        self._nodes[label] = widget
+        self._nodes_layout.insertWidget(self._nodes_layout.count() - 1, widget)
+        self._animate_in(widget)
+        QTimer.singleShot(30, self._scroll_to_bottom)
+        self._summary.setText(f"正在处理：{label}")
+
+    def finish_node(self, node):
+        widget = self._nodes.get(node.label)
+        if widget is None:
+            self.add_pending(node.label)
+            widget = self._nodes[node.label]
+        widget.set_state(node.status, node)
+        self._results.append(node)
+        success = sum(1 for n in self._results if n.status == "success")
+        skipped = sum(1 for n in self._results if n.status == "skipped")
+        failed = sum(1 for n in self._results if n.status == "failed")
+        self._progress.set_progress(len(self._results), self._total)
+        self._summary.setText(
+            f"已处理 {len(self._results)}/{self._total}：成功 {success}，"
+            f"跳过 {skipped}，失败 {failed}"
+        )
+
+    def finish(self, outcome):
+        self._running = False
+        self._title.setText("DSH 导入完成")
+        self._summary.setText(outcome.summary_line())
+        self._progress.set_progress(self._total, self._total)
+        self._ok.setEnabled(True)
+        self._ok.setFocus()
+
+    def fail(self, message: str):
+        self._running = False
+        self._title.setText("DSH 导入失败")
+        self._summary.setText(message)
+        self._ok.setEnabled(True)
+
+    def closeEvent(self, event):
+        if self._running:
+            event.ignore()
+            return
+        super().closeEvent(event)
+
+    def _scroll_to_bottom(self):
+        bar = self._scroll.verticalScrollBar()
+        bar.setValue(bar.maximum())
+
+    def _animate_in(self, widget):
+        """新节点从 0 高度展开，配合滚动形成逐个出现的效果。"""
+        target = max(widget.sizeHint().height(), 60)
+        widget.setMaximumHeight(0)
+        anim = QPropertyAnimation(widget, b"maximumHeight", widget)
+        anim.setDuration(220)
+        anim.setStartValue(0)
+        anim.setEndValue(target)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        anim.finished.connect(lambda: widget.setMaximumHeight(16777215))
+        anim.start()
+
 
 class LogoLoaderThread(QThread):
     """异步加载Logo的线程"""
@@ -73,12 +379,37 @@ class LoginThread(QThread):
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
             
+            channel = self.account_data.get("channel_name", "pinduoduo")
+
+            # 抖音：已有会话可用时直接返回，不再启动浏览器
+            if str(channel).lower() == "douyin":
+                shop_id = self.account_data.get("shop_id")
+                user_id = self.account_data.get("user_id")
+                if shop_id and user_id and account_service.verify_douyin_session(shop_id, user_id):
+                    self.login_finished.emit({
+                        "verify_only": True,
+                        "channel_name": channel,
+                        "shop_id": shop_id,
+                        "user_id": user_id,
+                        "username": self.account_data.get("username"),
+                    })
+                    return
+            # 抖音：验证时复用「店铺+账号」作用域的 profile，否则会打开
+            # 一个未登录的新浏览器，只能重新登录（密码往往为空）而失败。
+            profile_scope = None
+            if str(channel).lower() == "douyin":
+                shop_id = self.account_data.get("shop_id")
+                user_id = self.account_data.get("user_id")
+                if shop_id and user_id:
+                    profile_scope = f"douyin:{shop_id}:{user_id}"
+
             # 执行登录
             result = loop.run_until_complete(
                 account_service.login(
                     name=self.account_data["username"],
                     password=self.account_data["password"],
-                    channel_name=self.account_data.get("channel_name", "pinduoduo"),
+                    channel_name=channel,
+                    profile_scope=profile_scope,
                 )
             )
             
@@ -291,6 +622,7 @@ class AccountCard(CardWidget):
             status_badge = InfoBadge.info(f"● {self.status}", self)
         
         status_badge.setFont(QFont("Microsoft YaHei", 9, QFont.Weight.Bold))
+        status_badge.setObjectName("statusBadge")
         return status_badge
     
     def connectSignals(self):
@@ -313,13 +645,17 @@ class AccountCard(CardWidget):
         self.account_data["status"] = new_status
         self.status = self.getStatusText(new_status)
         
-        # 重新创建状态标签
-        old_badge = self.action_widget.layout().itemAt(0).widget()
-        if old_badge:
-            old_badge.deleteLater()
-            
+        # 重新创建状态标签：先移除所有旧状态标签（不能只删 itemAt(0)，
+        # 那里可能是平台标签，删错会留下两个状态徽章）
+        layout = self.action_widget.layout()
+        for index in reversed(range(layout.count())):
+            widget = layout.itemAt(index).widget()
+            if widget is not None and widget.objectName() == "statusBadge":
+                layout.takeAt(index)
+                widget.deleteLater()
+
         new_badge = self.createStatusBadge()
-        self.action_widget.layout().insertWidget(0, new_badge, 0, Qt.AlignmentFlag.AlignRight)
+        layout.insertWidget(0, new_badge, 0, Qt.AlignmentFlag.AlignRight)
 
 
 class UserManagerWidget(QFrame):
@@ -329,6 +665,8 @@ class UserManagerWidget(QFrame):
         super().__init__(parent=parent)
         self.accounts_data = []  # 存储账号数据
         self._loaded_once = False
+        self._dsh_thread: Optional[DshImportThread] = None
+        self._dsh_dialog: Optional[DshImportDialog] = None
         self.setupUI()
         QTimer.singleShot(300, self._maybeLoadOnShow)
         
@@ -357,6 +695,8 @@ class UserManagerWidget(QFrame):
         # 连接按钮信号
         self.add_btn.clicked.connect(self.onAddAccount)
         self.refresh_btn.clicked.connect(self.reloadAccounts)
+        self.dsh_import_btn.clicked.connect(self.onImportFromDsh)
+        self.dsh_sync_btn.clicked.connect(self.onSyncDshShops)
         
         # 添加到主布局
         main_layout.addWidget(header_widget)
@@ -394,12 +734,23 @@ class UserManagerWidget(QFrame):
         self.refresh_btn = PushButton("刷新")
         self.refresh_btn.setIcon(FIF.UPDATE)
         self.refresh_btn.setFixedSize(80, 40)
-        
+
+        # DSH 插件导入/同步
+        self.dsh_import_btn = PushButton("导入 DSH")
+        self.dsh_import_btn.setIcon(FIF.CLOUD_DOWNLOAD)
+        self.dsh_import_btn.setFixedSize(110, 40)
+
+        self.dsh_sync_btn = PushButton("同步 DSH")
+        self.dsh_sync_btn.setIcon(FIF.SYNC)
+        self.dsh_sync_btn.setFixedSize(110, 40)
+
         # 按钮容器
         buttons_widget = QWidget()
         buttons_layout = QHBoxLayout(buttons_widget)
         buttons_layout.setContentsMargins(0, 0, 0, 0)
         buttons_layout.setSpacing(10)
+        buttons_layout.addWidget(self.dsh_import_btn)
+        buttons_layout.addWidget(self.dsh_sync_btn)
         buttons_layout.addWidget(self.refresh_btn)
         buttons_layout.addWidget(self.add_btn)
         
@@ -532,6 +883,65 @@ class UserManagerWidget(QFrame):
     def reloadAccounts(self):
         """重新加载账号"""
         self.loadAccountsFromDB()
+
+    def onImportFromDsh(self):
+        """从 DSH shop-accounts 插件导入店铺（首次导入会先确认）"""
+        self._start_dsh_import(confirm=True)
+
+    def onSyncDshShops(self):
+        """同步 DSH 插件中新增的店铺"""
+        self._start_dsh_import(confirm=False)
+
+    def _start_dsh_import(self, confirm: bool):
+        if self._dsh_thread is not None and self._dsh_thread.isRunning():
+            return
+        if confirm:
+            reply = QMessageBox.question(
+                self,
+                "从 DSH 导入店铺",
+                "将读取 DSH shop-accounts 插件中的店铺与登录态，导入到本应用。\n\n"
+                "导入前请先关闭 ego lite（运行中无法读取登录态）。是否继续？",
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
+        self.dsh_import_btn.setEnabled(False)
+        self.dsh_sync_btn.setEnabled(False)
+        self.stats_label.setText("正在读取 DSH 店铺…")
+
+        self._dsh_dialog = DshImportDialog(self)
+        try:
+            self._dsh_dialog.set_total(len(load_accounts()))
+        except Exception:
+            self._dsh_dialog.set_total(0)
+        self._dsh_dialog.show()
+
+        self._dsh_thread = DshImportThread(self)
+        self._dsh_thread.progress.connect(self._on_dsh_progress)
+        self._dsh_thread.node_started.connect(self._dsh_dialog.add_pending)
+        self._dsh_thread.node_done.connect(self._dsh_dialog.finish_node)
+        self._dsh_thread.done.connect(self._on_dsh_done)
+        self._dsh_thread.start()
+
+    def _on_dsh_progress(self, message: str):
+        self.stats_label.setText(message)
+
+    def _on_dsh_done(self, result):
+        self.dsh_import_btn.setEnabled(True)
+        self.dsh_sync_btn.setEnabled(True)
+
+        if isinstance(result, Exception):
+            self.updateStats()
+            if self._dsh_dialog is not None:
+                self._dsh_dialog.fail(str(result) or type(result).__name__)
+            return
+
+        if result.changed:
+            self.loadAccountsFromDB()
+        else:
+            self.updateStats()
+        if self._dsh_dialog is not None:
+            self._dsh_dialog.finish(result)
     
     def onVerifyAccount(self, account_data: dict):
         """验证账号"""
@@ -563,6 +973,18 @@ class UserManagerWidget(QFrame):
         
         try:
             if result:  # 登录成功，result是一个包含信息的字典
+                if result.get("verify_only"):
+                    account_service.update_account_status(
+                        account_data["channel_name"], account_data["shop_id"],
+                        account_data["user_id"], 1,
+                    )
+                    account_card.updateStatus(1)
+                    QMessageBox.information(
+                        self, "验证成功",
+                        f"账号 '{account_data['username']}' 会话有效，已标记在线。",
+                    )
+                    self.reloadAccounts()
+                    return
                 # 首先更新cookies（重要！）
                 cookies_updated = account_service.update_account_cookies(
                     channel_name=account_data["channel_name"],
@@ -626,7 +1048,12 @@ class UserManagerWidget(QFrame):
         self.add_btn.setText("添加账号")
 
         if not result:
-            QMessageBox.warning(self, "添加失败", "登录验证失败，请检查账号和密码后重试。")
+            QMessageBox.warning(
+                self,
+                "添加失败",
+                "登录验证失败。请确认账号密码正确、验证码/滑块已在弹出的浏览器里完成；"
+                "如果浏览器没有弹出或立即关闭，请关闭该账号已打开的浏览器窗口后重试。",
+            )
             return
 
         try:
@@ -665,6 +1092,9 @@ class UserManagerWidget(QFrame):
             )
 
             if success:
+                # 登录已经成功（cookies/会话都已入库），直接标记在线，
+                # 不需要用户再点一次「验证」。
+                account_service.update_account_status(channel_name, shop_id, user_id, 1)
                 QMessageBox.information(self, "成功", f"账号 '{username}' 已成功添加到店铺 '{shop_name}'！")
                 self.reloadAccounts()
             else:

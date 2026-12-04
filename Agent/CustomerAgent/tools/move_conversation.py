@@ -15,6 +15,7 @@ logger = get_logger("TransferConversationTool")
 
 class TransferConversationParams(BaseModel):
     """会话转接参数"""
+    channel_type: Optional[str] = Field(default=None, description="渠道类型（受信任注入）")
     shop_id: Optional[Union[str, int]] = Field(default=None, description="店铺ID")
     user_id: Optional[Union[str, int]] = Field(default=None, description="用户ID（账号ID）")
     recipient_uid: Optional[str] = Field(default=None, description="接收转接的用户UID")
@@ -34,7 +35,9 @@ def transfer_conversation(params: TransferConversationParams) -> str:
         if not all([params.shop_id, params.user_id, params.recipient_uid]):
             return "转接失败：缺少必要的会话信息"
 
-        sender = get_sender()
+        sender = get_sender(params.channel_type)
+        if sender is None:
+            return "转接失败：当前渠道暂不支持转人工"
         cs_list = sender.get_cs_list(str(params.shop_id), str(params.user_id))
         my_cs_uid = f"cs_{params.shop_id}_{params.user_id}"
         if cs_list and isinstance(cs_list, dict):

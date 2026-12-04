@@ -251,6 +251,13 @@ class ProductManager(BaseRequest):
 
             self._product_source = DouyinProductSource(self.shop_id, self.user_id)
         result = self._product_source.fetch_product_list(page=page, size=size)
+        if not result.get("success"):
+            # 抖店商品页首次打开常常超时（网络慢/页面冷启动），重试一次
+            logger.warning(
+                f"抖店商品页读取失败，重试一次: shop_id={self.shop_id}, "
+                f"reason={result.get('error_msg', 'unknown')}"
+            )
+            result = self._product_source.fetch_product_list(page=page, size=size)
         if result.get("success"):
             _platform_fetch_cache[cache_key] = (time.monotonic(), result)
             for product in result.get("products", []):
