@@ -1,0 +1,131 @@
+"""平台适配器配置表（逆向自闪回客户端的平台适配层）。
+
+每个平台一份配置，字段语义与闪回一致：
+  chat_url              客服工作台地址
+  chat_area             聊天消息区容器
+  conversation_item     会话列表项
+  conversation_active   当前选中会话
+  message_content       单条消息正文 / 发送输入框所在区域
+  buyer_id_attr         从会话元素属性取买家 ID
+  buyer_id_pattern      从头像 URL 提取买家 ID
+  auto_message_markers  机器人/系统消息标记，命中则不回复
+  login_url_needles     出现这些片段说明需要登录
+  list_url              商品列表页
+  client_shim           是否需要 Electron/客户端桥接
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional
+
+
+@dataclass(frozen=True)
+class PlatformAdapter:
+    channel: str
+    label: str
+    chat_url: str
+    chat_area: str
+    conversation_item: str
+    message_content: str
+    conversation_active: str = ""
+    buyer_id_attr: str = ""
+    buyer_id_pattern: str = ""
+    auto_message_markers: List[str] = field(default_factory=list)
+    login_url_needles: List[str] = field(default_factory=list)
+    list_url: str = ""
+    client_shim: bool = False
+    input_selector: str = ""
+    send_key: str = "Enter"
+
+
+ADAPTERS: Dict[str, PlatformAdapter] = {
+    "pinduoduo": PlatformAdapter(
+        channel="pinduoduo",
+        label="拼多多",
+        chat_url="https://mms.pinduoduo.com/chat-merchant/index.html",
+        chat_area="#merchantChatPanelMain",
+        conversation_item=".chat-list > li.chat-item",
+        conversation_active=".chat-list li.chat-item.active",
+        message_content=".msg-content",
+        buyer_id_attr="data-random",
+        buyer_id_pattern=r"^(\d+)-",
+        auto_message_markers=["机器人"],
+        login_url_needles=["login", "mms.pinduoduo.com/login"],
+        list_url="https://mms.pinduoduo.com/goods/goods_list",
+    ),
+    "douyin": PlatformAdapter(
+        channel="douyin",
+        label="抖音",
+        chat_url="https://im.jinritemai.com/pc_seller_v2/main/workspace",
+        chat_area='.messageList, [class*="messageList"]',
+        conversation_item='[data-qa-id="conversation-item"]',
+        message_content='[data-qa-id="message-content"]',
+        buyer_id_pattern=r"tos-cn-avt-0015_([A-Za-z0-9_]+)",
+        auto_message_markers=["商家配置发送", "抖音电商智能客服发送", "系统消息", "智能客服"],
+        login_url_needles=["login", "passport", "sso"],
+        list_url="https://fxg.jinritemai.com/ffa/g/list",
+    ),
+    "kuaishou": PlatformAdapter(
+        channel="kuaishou",
+        label="快手",
+        chat_url="https://im.kwaixiaodian.com/workbench",
+        chat_area="div.new-workbench-container",
+        conversation_item=".SessionBaseCard",
+        message_content=".cs-message-matcher-card-wrapper",
+        buyer_id_pattern=r"uhead/(?:[^/]+/)*([A-Za-z0-9+=_-]{16,})_s\.jpg",
+        auto_message_markers=["[自动消息]"],
+        login_url_needles=["login.kwaixiaodian.com", "login", "passport"],
+        list_url="https://s.kwaixiaodian.com/zone/goods/v1/list",
+    ),
+    "xiaohongshu": PlatformAdapter(
+        channel="xiaohongshu",
+        label="小红书",
+        chat_url="https://walle.xiaohongshu.com/cstools/seller/dashboard",
+        chat_area=".farmer-chat-app",
+        conversation_item=".chat-item",
+        conversation_active=".chat-item.active",
+        message_content=".message-bubble-carrier",
+        buyer_id_attr="data-key",
+        login_url_needles=["customer.xiaohongshu.com", "cstools/login", "login", "passport"],
+        list_url="https://ark.xiaohongshu.com/app-item/list/shelf",
+        client_shim=True,
+    ),
+    "xianyu": PlatformAdapter(
+        channel="xianyu",
+        label="闲鱼",
+        chat_url="https://www.goofish.com/im",
+        chat_area='main[class*="chat-main--"]',
+        conversation_item='[class*="conversation-item"]',
+        message_content='[class*="message-content--"]',
+        login_url_needles=["login", "passport", "havanaone", "qrcode"],
+        list_url="https://www.goofish.com/personal",
+    ),
+    "wechat": PlatformAdapter(
+        channel="wechat",
+        label="微信小店",
+        chat_url="https://store.weixin.qq.com/shop/kf",
+        chat_area=".home-wrap",
+        conversation_item="#session-list-container li.session-item-container",
+        message_content="#chat-scroll-view div.msg:has(.message-item)",
+        buyer_id_attr="data-room-id",
+        auto_message_markers=["系统消息"],
+        login_url_needles=["redirect_url="],
+        list_url="https://store.weixin.qq.com/shop/goods/list",
+    ),
+    "jingdong": PlatformAdapter(
+        channel="jingdong",
+        label="京东",
+        chat_url="https://dongdong.jd.com/",
+        chat_area="#t-chat-scroll",
+        conversation_item=".session-item",
+        message_content="#t-chat-scroll .message_left, #t-chat-scroll .message_right",
+        login_url_needles=["passport.jd.com", "login"],
+        list_url="https://ware.shop.jd.com/rest/shop/ware/publish3",
+    ),
+}
+
+
+def get_adapter(channel: Optional[str]) -> Optional[PlatformAdapter]:
+    if not channel:
+        return None
+    return ADAPTERS.get(str(channel).strip().lower())

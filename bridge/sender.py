@@ -83,10 +83,54 @@ class DouyinSender(ReplySender):
         return self._client(shop_id, user_id).move_conversation(recipient_uid, cs_uid)
 
 
+class BrowserSender(ReplySender):
+    """浏览器渠道发送器：委托运行中的 BrowserChatChannel。"""
+
+    def __init__(self, channel: str):
+        self.channel = channel
+
+    def _client(self, shop_id, user_id):
+        from Channel.adapters.browser_channel import get_instance
+
+        return get_instance(self.channel, shop_id, user_id)
+
+    def send_text(self, shop_id, user_id, recipient_uid, text):
+        import asyncio
+
+        client = self._client(shop_id, user_id)
+        if client is None or client.loop is None:
+            return {"success": False, "reason": "browser_channel_not_running"}
+        future = asyncio.run_coroutine_threadsafe(
+            client.send_text(str(recipient_uid), str(text)), client.loop
+        )
+        try:
+            ok = future.result(20)
+        except Exception as exc:
+            return {"success": False, "reason": type(exc).__name__}
+        return {"success": bool(ok)}
+
+    def send_image(self, shop_id, user_id, recipient_uid, image_url):
+        return {"success": False, "reason": "browser_image_not_supported"}
+
+    def send_product_card(self, shop_id, user_id, recipient_uid, goods_id, biz_type=2):
+        return {"success": False, "reason": "browser_card_not_supported"}
+
+    def get_cs_list(self, shop_id, user_id):
+        return None
+
+    def transfer_to_cs(self, shop_id, user_id, recipient_uid, cs_uid):
+        return {"success": False, "reason": "browser_transfer_not_supported"}
+
+
 # 渠道 -> 发送器 注册表
 _SENDERS = {
     ChannelType.PINDUODUO: PinduoduoSender(),
     ChannelType.DOUYIN: DouyinSender(),
+    ChannelType.KUAISHOU: BrowserSender("kuaishou"),
+    ChannelType.XIAOHONGSHU: BrowserSender("xiaohongshu"),
+    ChannelType.XIANYU: BrowserSender("xianyu"),
+    ChannelType.WECHAT: BrowserSender("wechat"),
+    ChannelType.JINGDONG: BrowserSender("jingdong"),
 }
 
 
